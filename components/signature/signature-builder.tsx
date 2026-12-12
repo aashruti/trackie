@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { saveSignatureAction } from "@/app/(app)/me/signature/actions";
 import { Field, FormMessage, INPUT_CLASS as INPUT } from "@/components/ui/form";
 import {
@@ -13,6 +13,7 @@ import {
   validateSignature,
   type SignatureFields,
 } from "@/lib/signature/render";
+import { loadEmbeddedImages, type EmbeddedImages } from "@/lib/signature/embed";
 
 type Msg = { ok: boolean; text: string };
 
@@ -33,10 +34,19 @@ export function SignatureBuilder({
   const [lastSaved, setLastSaved] = useState(saved ? initial : null);
   const [msg, setMsg] = useState<Msg | null>(null);
   const [isPending, startTransition] = useTransition();
-  const previewRef = useRef<HTMLDivElement>(null);
+  // The copied signature carries its images inside it (data: URIs, which Outlook
+  // sends as inline attachments), so they show even when the recipient blocks
+  // external images. Loaded once, up front, so Copy doesn't wait on the network.
+  const embedded = useRef<Promise<EmbeddedImages> | null>(null);
+  useEffect(() => {
+    const load = loadEmbeddedImages(assetBase);
+    load.catch(() => {}); // Reported when Copy is clicked.
+    embedded.current = load;
+  }, [assetBase]);
 
   // Every user-entered value is escaped by the renderer (see render.test.ts), so
-  // this is safe to inject into the preview.
+  // this is safe to inject into the preview. The preview and "Copy HTML source"
+  // link to the hosted images; "Copy signature" embeds them.
   const html = useMemo(() => renderSignatureHtml(f, assetBase), [f, assetBase]);
   const dirty = !lastSaved || JSON.stringify(lastSaved) !== JSON.stringify(f);
 
@@ -89,30 +99,34 @@ export function SignatureBuilder({
 
   async function copySignature() {
     if (!canCopy()) return;
+    const images = embedded.current ?? (embedded.current = loadEmbeddedImages(assetBase));
+    const embeddedHtml = images.then((img) => renderSignatureHtml(f, (file) => img[file]));
+    // Retried on the next click instead of caching a failed load.
+    embeddedHtml.catch(() => { embedded.current = null; });
+    const copied = "Copied with the logos embedded. Paste it into your email signature settings.";
     try {
+      // The clipboard write must start inside the click, so the HTML goes in as a
+      // promise (Safari refuses a write that starts after an await).
       await navigator.clipboard.write([
         new ClipboardItem({
-          "text/html": new Blob([html], { type: "text/html" }),
+          "text/html": embeddedHtml.then((h) => new Blob([h], { type: "text/html" })),
           "text/plain": new Blob([renderSignatureText(f)], { type: "text/plain" }),
         }),
       ]);
-      setMsg({ ok: true, text: "Copied. Paste it into your email signature settings." });
+      setMsg({ ok: true, text: copied });
     } catch {
-      // Older browsers have no rich clipboard API: copy the rendered preview instead.
-      const selection = window.getSelection();
-      if (previewRef.current && selection) {
-        const range = document.createRange();
-        range.selectNodeContents(previewRef.current);
-        selection.removeAllRanges();
-        selection.addRange(range);
-        const copied = document.execCommand("copy");
-        selection.removeAllRanges();
-        setMsg(
-          copied
-            ? { ok: true, text: "Copied. Paste it into your email signature settings." }
-            : { ok: false, text: "Could not copy. Select the preview and copy it by hand." },
-        );
+      // Copying hosted logos instead would bring back the blocked-image problem.
+      const loaded = await embeddedHtml.catch(() => null);
+      if (!loaded) {
+        setMsg({ ok: false, text: "Could not load the logos to embed. Reload the page and try again." });
+        return;
       }
+      // Older browsers have no rich clipboard API: copy rendered HTML by selection.
+      setMsg(
+        copyBySelection(loaded)
+          ? { ok: true, text: copied }
+          : { ok: false, text: "Could not copy. Select the preview and copy it by hand." },
+      );
     }
   }
 
@@ -263,27 +277,58 @@ export function SignatureBuilder({
           </div>
           {/* Always white: most recipients read mail on white, even in Trackie's dark theme. */}
           <div className="overflow-x-auto rounded-lg border border-border bg-white p-5">
-            <div ref={previewRef} dangerouslySetInnerHTML={{ __html: html }} />
+            <div dangerouslySetInnerHTML={{ __html: html }} />
           </div>
           {msg && <div className="mt-3"><FormMessage ok={msg.ok}>{msg.text}</FormMessage></div>}
           {testEnvironment && (
             <p className="mt-3 text-[12px] text-text-muted">
-              This is a test copy of Trackie, so copied logos point to it and may not load for recipients. Copy from the live Trackie site instead.
+              This is a test copy of Trackie, so logos in the copied HTML source point to it and may not load for recipients. Copy from the live Trackie site instead.
             </p>
           )}
         </div>
 
         <div className="rounded-xl border border-border bg-surface p-5 shadow-sm">
           <h2 className="mb-3 text-[15px] font-semibold text-text-primary">Add it to your email</h2>
+          <p className="mb-3 text-[13px] text-text-secondary">
+            Copy signature puts the logos inside the signature, so recipients see them without clicking
+            &ldquo;Download external images&rdquo;. Paste with ⌘V or Ctrl+V, not as plain text.
+          </p>
           <dl className="space-y-3 text-[13px] text-text-secondary">
-            <Step name="Gmail">Settings → See all settings → General → Signature → Create new, then paste and save.</Step>
             <Step name="Outlook on the web and new Outlook">Settings → Accounts → Signatures → New signature, then paste and save.</Step>
             <Step name="Classic Outlook">File → Options → Mail → Signatures → New, then paste and click OK.</Step>
+            <Step name="Gmail">
+              Settings → See all settings → General → Signature → Create new. Gmail drops embedded images, so
+              select the preview above, copy it and paste that instead. Its logos are links, which some
+              recipients have to allow.
+            </Step>
           </dl>
         </div>
       </section>
     </div>
   );
+}
+
+// Renders the HTML off-screen and copies it as a selection, so the clipboard gets
+// rich content (with its embedded images) where ClipboardItem is unavailable.
+function copyBySelection(html: string): boolean {
+  const selection = window.getSelection();
+  if (!selection) return false;
+  const holder = document.createElement("div");
+  holder.style.position = "fixed";
+  holder.style.left = "-10000px";
+  holder.style.background = "#ffffff";
+  holder.innerHTML = html;
+  document.body.appendChild(holder);
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(holder);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return document.execCommand("copy");
+  } finally {
+    selection.removeAllRanges();
+    holder.remove();
+  }
 }
 
 // A group, not a <label>: a label wrapping buttons forwards clicks on its text to the first one.

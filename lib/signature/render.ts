@@ -41,6 +41,24 @@ export const BADGES = [
   },
 ] as const;
 
+// Every image a signature can show. The files live in public/signature/.
+export const SIGNATURE_IMAGES = ["datagami-logo.png", "edudron-icon.png", "ibm-ice.png"] as const;
+export type SignatureImage = (typeof SIGNATURE_IMAGES)[number];
+
+/**
+ * Where each image's `src` points: an asset base URL (hosted images, which the
+ * recipient's mail client fetches and usually blocks until they click "Download
+ * images"), or a function that returns the src, such as a data: URI that
+ * embeds the image in the signature.
+ */
+export type SignatureImageSource = string | ((file: SignatureImage) => string);
+
+function imageResolver(images: SignatureImageSource): (file: SignatureImage) => string {
+  if (typeof images === "function") return images;
+  const base = images.replace(/\/+$/, "");
+  return (file) => `${base}/signature/${file}`;
+}
+
 export type SignatureFields = {
   layout: string;
   font: string;
@@ -137,19 +155,21 @@ const telLinks = (phone: string, color: string) =>
 const spaced = (html: string, side: "top" | "bottom") =>
   `<table cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;"><tr><td style="padding-${side}:8px;">${html}</td></tr></table>`;
 
-function badgeImg(f: SignatureFields, base: string): string {
+type Src = (file: SignatureImage) => string;
+
+function badgeImg(f: SignatureFields, src: Src): string {
   const badge = BADGES.find((b) => b.value === f.badge);
   if (!badge || badge.value === "none") return "";
   return spaced(
-    `<img src="${esc(base)}/signature/${badge.file}" width="${badge.width}" height="${badge.height}" alt="${esc(badge.alt)}" style="display:block;border:0;">`,
+    `<img src="${esc(src(badge.file))}" width="${badge.width}" height="${badge.height}" alt="${esc(badge.alt)}" style="display:block;border:0;">`,
     "top",
   );
 }
 
-function lmsRow(base: string, font: string): string {
+function lmsRow(src: Src, font: string): string {
   return spaced(
     `<table cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;"><tr>` +
-    `<td style="padding:8px 8px 0 0;vertical-align:middle;border-top:1px solid #E5E7EB;"><img src="${esc(base)}/signature/edudron-icon.png" width="20" height="28" alt="EduDron" style="display:block;border:0;"></td>` +
+    `<td style="padding:8px 8px 0 0;vertical-align:middle;border-top:1px solid #E5E7EB;"><img src="${esc(src("edudron-icon.png"))}" width="20" height="28" alt="EduDron" style="display:block;border:0;"></td>` +
     `<td style="padding:8px 0 0 0;vertical-align:middle;border-top:1px solid #E5E7EB;${font}font-size:12px;line-height:18px;color:${GREY};">Our flagship LMS platform&nbsp;&nbsp;&middot;&nbsp;&nbsp;<a href="${LMS.href}" style="color:${LINK};text-decoration:none;font-weight:bold;">${LMS.label}</a></td>` +
     `</tr></table>`,
     "top",
@@ -157,7 +177,7 @@ function lmsRow(base: string, font: string): string {
 }
 
 // Each text block sets its own font: classic Outlook doesn't reliably inherit it.
-function renderCard(f: SignatureFields, base: string, font: string): string {
+function renderCard(f: SignatureFields, src: Src, font: string): string {
   const accent = inList(ACCENTS, f.accentColor) ? f.accentColor : DEFAULT_ACCENT;
   const contact = [
     f.showEmail && f.email && mailLink(f.email, GREY),
@@ -185,15 +205,15 @@ function renderCard(f: SignatureFields, base: string, font: string): string {
 
   return (
     `<table cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;"><tr>` +
-    `<td style="padding:0 20px 0 0;vertical-align:middle;"><a href="${WEBSITE.href}"><img src="${esc(base)}/signature/datagami-logo.png" width="140" height="81" alt="Datagami" style="display:block;border:0;"></a></td>` +
+    `<td style="padding:0 20px 0 0;vertical-align:middle;"><a href="${WEBSITE.href}"><img src="${esc(src("datagami-logo.png"))}" width="140" height="81" alt="Datagami" style="display:block;border:0;"></a></td>` +
     `<td width="3" bgcolor="${accent}" style="width:3px;background-color:${accent};font-size:0;line-height:0;">&nbsp;</td>` +
-    `<td style="padding:0 0 0 20px;vertical-align:top;">${lines}${badgeImg(f, base)}${f.showEdudron ? lmsRow(base, font) : ""}</td>` +
+    `<td style="padding:0 0 0 20px;vertical-align:top;">${lines}${badgeImg(f, src)}${f.showEdudron ? lmsRow(src, font) : ""}</td>` +
     `</tr></table>`
   );
 }
 
 // Plain stacked bold lines with no logo: "Title | phone" share a line.
-function renderPlain(f: SignatureFields, base: string, font: string): string {
+function renderPlain(f: SignatureFields, src: Src, font: string): string {
   const style = `${font}font-size:15px;line-height:24px;font-weight:bold;color:#111111;`;
   const titleLine = [f.title && esc(f.title), f.phone && telLinks(f.phone, "#111111")]
     .filter(Boolean)
@@ -210,16 +230,16 @@ function renderPlain(f: SignatureFields, base: string, font: string): string {
   ]
     .filter(Boolean)
     .join("");
-  return `${lines}${badgeImg(f, base)}${f.showEdudron ? lmsRow(base, font) : ""}`;
+  return `${lines}${badgeImg(f, src)}${f.showEdudron ? lmsRow(src, font) : ""}`;
 }
 
 /**
  * Email-client HTML: nested tables and inline styles only, because Gmail and
- * Outlook strip stylesheets and Outlook ignores flexbox. Images need an absolute
- * public URL (`assetBase`) — the recipient's mail client fetches them.
+ * Outlook strip stylesheets and Outlook ignores flexbox. `images` is either an
+ * absolute public asset base URL or a resolver (see SignatureImageSource).
  */
-export function renderSignatureHtml(f: SignatureFields, assetBase: string): string {
-  const base = assetBase.replace(/\/+$/, "");
+export function renderSignatureHtml(f: SignatureFields, images: SignatureImageSource): string {
+  const src = imageResolver(images);
   const font = `font-family:${(FONTS.find((x) => x.value === f.font) ?? FONTS[0]).css};`;
   const signOff = f.signOff
     ? spaced(
@@ -227,7 +247,7 @@ export function renderSignatureHtml(f: SignatureFields, assetBase: string): stri
         "bottom",
       )
     : "";
-  return signOff + (f.layout === "plain" ? renderPlain(f, base, font) : renderCard(f, base, font));
+  return signOff + (f.layout === "plain" ? renderPlain(f, src, font) : renderCard(f, src, font));
 }
 
 export function renderSignatureText(f: SignatureFields): string {
