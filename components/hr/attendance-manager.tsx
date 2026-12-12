@@ -7,6 +7,7 @@ import type { AttendanceDayType } from "@/lib/db/enums";
 import { MonthSwitcher } from "@/components/hr/month-switcher";
 import { previewAttendanceAction, commitAttendanceAction, overrideAttendanceAction, setAttendanceExceptionsAction, getDayAttendanceAction, getEmployeeCalendarAction } from "@/app/(app)/hr/attendance/actions";
 import type { MyAttendance, DayMark } from "@/lib/dal/hr/attendance";
+import { cycleDayLabel } from "@/lib/hr/payroll-cycle";
 
 const OVERRIDE_OPTIONS: AttendanceDayType[] = ["office", "half-day", "wfh", "official-visit", "comp-off", "paid-leave", "unpaid-leave", "weekly-off", "holiday", "absent"];
 
@@ -53,10 +54,6 @@ function Cell({
 
 function fmtDate(iso: string) {
   return new Date(iso + "T00:00:00Z").toLocaleDateString("en-GB", { weekday: "short", day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
-}
-
-function dayNum(iso: string) {
-  return Number(iso.slice(8, 10));
 }
 
 const LEGEND: [AttendanceDayType, string][] = [
@@ -115,7 +112,7 @@ export function AttendanceManager({
             {l}
           </button>
         ))}
-        {(tab === "grid" || tab === "calendar") && <div className="ml-auto pb-1.5"><MonthSwitcher year={year} month={month} /></div>}
+        {(tab === "grid" || tab === "calendar") && <div className="ml-auto pb-1.5"><MonthSwitcher year={year} month={month} payrollCycle /></div>}
       </div>
       {tab === "day" && <MarkDayPanel employees={employees} grid={grid} />}
       {tab === "upload" && <UploadPanel />}
@@ -460,8 +457,8 @@ function PreviewGrid({ dates, matched }: { dates: string[]; matched: AttendanceP
         <thead>
           <tr className="border-b border-border bg-surface-sunken">
             <th className="sticky left-0 z-10 bg-surface-sunken px-3 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-text-muted">Employee</th>
-            {dates.map((d) => (
-              <th key={d} title={fmtDate(d)} className="cursor-default px-1 py-2 text-center text-[10px] font-semibold text-text-muted">{dayNum(d)}</th>
+            {dates.map((d, i) => (
+              <th key={d} title={fmtDate(d)} className="cursor-default whitespace-nowrap px-1 py-2 text-center text-[10px] font-semibold text-text-muted">{cycleDayLabel(d, i)}</th>
             ))}
           </tr>
         </thead>
@@ -513,7 +510,7 @@ function GridPanel({ grid }: { grid: { days: string[]; rows: MonthGridRow[] } })
           <thead>
             <tr className="border-b border-border bg-surface-sunken">
               <th className="sticky left-0 z-10 bg-surface-sunken px-3 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-text-muted">Employee</th>
-              {grid.days.map((d) => <th key={d} title={fmtDate(d)} className="cursor-default px-1 py-2 text-center text-[10px] font-semibold text-text-muted">{dayNum(d)}</th>)}
+              {grid.days.map((d, i) => <th key={d} title={fmtDate(d)} className="cursor-default whitespace-nowrap px-1 py-2 text-center text-[10px] font-semibold text-text-muted">{cycleDayLabel(d, i)}</th>)}
             </tr>
           </thead>
           <tbody>
@@ -628,12 +625,12 @@ function CalendarView({ data }: { data: MyAttendance & { name: string; code: str
         </div>
         <div className="grid grid-cols-7 gap-1.5">
           {Array.from({ length: firstDow }).map((_, i) => <div key={`p${i}`} />)}
-          {data.days.map((d) => {
+          {data.days.map((d, i) => {
             const c = data.cells[d];
             const m = c ? DAY_META[c.dayType] : null;
             return (
               <div key={d} title={`${fmtDate(d)}${m ? " · " + m.label : ""}${c?.isLate ? ` · Late ${c.lateMinutes} min` : ""}${c?.isEarlyLeave ? ` · Leaving early ${c.earlyMinutes} min` : ""}`} className={`relative grid aspect-square place-items-center rounded-md border border-border-subtle ${m ? m.cls : "bg-surface-sunken/40"}`}>
-                <span className="absolute left-1 top-0.5 text-[9px] text-text-muted">{dayNum(d)}</span>
+                <span className="absolute left-1 top-0.5 text-[9px] text-text-muted">{cycleDayLabel(d, i)}</span>
                 {m && <span className="text-[11px] font-semibold">{m.label}</span>}
                 {c?.isLate && <span className="absolute right-0.5 top-0.5 rounded-sm bg-[var(--pending)] px-0.5 text-[7px] font-bold text-[var(--primary-fg)]">LC</span>}
                 {c?.isEarlyLeave && <span className="absolute bottom-0.5 right-0.5 rounded-sm bg-[var(--negative)] px-0.5 text-[7px] font-bold text-white">LE</span>}

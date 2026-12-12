@@ -8,11 +8,11 @@ import { stampedDeleteWhere } from "@/lib/dal/audit";
 import { UserError } from "@/lib/dal/errors";
 import { getEmployeeForUser } from "./leave";
 import type { AttendanceDayType, AttendanceSource } from "@/lib/db/enums";
+import { payrollCycle, payrollMonthOf } from "@/lib/hr/payroll-cycle";
 
 // Day types that count toward "present/worked" (half-day counts as 0.5).
 const PRESENT_TYPES: AttendanceDayType[] = ["office", "wfh", "official-visit", "comp-off"];
 
-const pad = (n: number) => String(n).padStart(2, "0");
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
 // ---- Pure pay computation (calibrated to the Datagami monthly salary sheet) --
@@ -82,21 +82,6 @@ export function computePay(i: PayInput): PayComputed {
   };
 }
 
-/** Payroll period [start, end] (inclusive, ISO) for a run labelled by `month`.
- *  cycleStartDay<=1 → the calendar month (2026,6 → 2026-06-01…2026-06-30).
- *  cycleStartDay=26 → the 26→25 cycle (2026,6 → 2026-05-26…2026-06-25). */
-export function cycleRange(year: number, month: number, cycleStartDay: number): { start: string; end: string; dates: string[] } {
-  const calendar = cycleStartDay <= 1;
-  const startMs = calendar ? Date.UTC(year, month - 1, 1) : Date.UTC(year, month - 2, cycleStartDay);
-  const endMs = calendar ? Date.UTC(year, month, 0) : Date.UTC(year, month - 1, cycleStartDay - 1);
-  const dates: string[] = [];
-  for (let t = startMs; t <= endMs; t += 86_400_000) {
-    const d = new Date(t);
-    dates.push(`${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`);
-  }
-  return { start: dates[0], end: dates[dates.length - 1], dates };
-}
-
 export type PayslipBreakdown = {
   gross: number;
   perDay: number;
@@ -149,9 +134,12 @@ export type PayrollPreview = {
   totals: { base: number; lop: number; net: number };
 };
 
-// Payroll v3 runs on the CALENDAR month — the leave-balance simulation is
-// month-based, so the pay window must be too (the 26→25 cycle is retired here).
-const CALENDAR_CYCLE = 1;
+// Payroll runs on Datagami's 26th → 25th payroll month (lib/hr/payroll-cycle.ts).
+// The running leave-balance simulation is month-based, so it buckets every
+// attendance day by the PAYROLL month it falls in, not its calendar month: the
+// pay window and the leave months always agree. Payroll month 1 (January) starts
+// on 26 December of the previous year, so those six days draw on the new year's
+// leave.
 
 // Absence days that draw from the leave balance (leave taken). WFH / official
 // visit / comp-off / holiday / weekly-off are worked-or-paid and don't. ½ = 0.5.
@@ -262,52 +250,32 @@ export function computeLines(emps: EmpInput[]): PayslipLine[] {
     .sort((a, b) => a.employeeCode.localeCompare(b.employeeCode));
 }
 
-async function buildPreview(year: number, month: number): Promise<PayrollPreview> {
-  const cycle = cycleRange(year, month, CALENDAR_CYCLE);
-  const yearStart = `${year}-01-01`;
-  const monthOf = (iso: string) => Number(iso.slice(5, 7));
+type AttendanceTally = {
+  employeeId: number;
+  date: string;
+  dayType: AttendanceDayType;
+  isLate: boolean;
+  source: AttendanceSource;
+  overriddenByUserId: number | null;
+};
+type MonthStats = { present: number; paidLeave: number; late: number };
 
-  const [empRows, recRows, [elType], balRows] = await Promise.all([
-    db
-      .select({
-        id: employeeProfiles.id,
-        code: employeeProfiles.employeeCode,
-        name: users.name,
-        base: employeeProfiles.monthlySalary,
-        insurance: employeeProfiles.insuranceMonthly,
-        professionalTax: employeeProfiles.professionalTax,
-        tds: employeeProfiles.tdsMonthly,
-        doj: employeeProfiles.dateOfJoining,
-      })
-      .from(employeeProfiles)
-      .innerJoin(users, eq(employeeProfiles.userId, users.id))
-      .where(eq(employeeProfiles.status, "active")),
-    // All attendance from the year start through the payroll month — needed for the
-    // running leave-balance simulation, not just this month.
-    db
-      .select({
-        employeeId: attendanceRecords.employeeId,
-        date: attendanceRecords.date,
-        dayType: attendanceRecords.dayType,
-        isLate: attendanceRecords.isLate,
-        source: attendanceRecords.source,
-        overriddenByUserId: attendanceRecords.overriddenByUserId,
-      })
-      .from(attendanceRecords)
-      .where(and(gte(attendanceRecords.date, yearStart), lte(attendanceRecords.date, cycle.end))),
-    db.select().from(leaveTypes).where(and(eq(leaveTypes.active, true), eq(leaveTypes.accrualMode, "monthly"))).limit(1),
-    db.select({ employeeId: leaveBalances.employeeId, entitlement: leaveBalances.entitlement, carriedForward: leaveBalances.carriedForward }).from(leaveBalances).where(eq(leaveBalances.year, year)),
-  ]);
-
-  const defaultEntitlement = elType ? Number(elType.annualEntitlement) : 18;
-  const balByEmp = new Map(balRows.map((b) => [b.employeeId, b]));
-
-  // Per employee: absence units by month (scanner excluded), plus this month's
-  // present / paid-leave / late tallies for the payslip breakdown.
+/** Bucket a payroll year's attendance by PAYROLL month (26th → 25th):
+ *  - absence units per employee per payroll month (scanner rows excluded: they
+ *    only count once HR has reviewed them into manual/import rows), and
+ *  - the target month's present / paid-leave / confirmed-late tallies.
+ *  Rows outside payroll `year` are ignored. No DB access. */
+export function tallyByPayrollMonth(
+  rows: AttendanceTally[],
+  year: number,
+  month: number,
+): { absByEmpMonth: Map<number, Map<number, number>>; monthStats: Map<number, MonthStats> } {
   const absByEmpMonth = new Map<number, Map<number, number>>();
-  const monthStats = new Map<number, { present: number; paidLeave: number; late: number }>();
-  for (const r of recRows) {
-    const m = monthOf(r.date);
+  const monthStats = new Map<number, MonthStats>();
+  for (const r of rows) {
+    const pm = payrollMonthOf(r.date);
+    if (pm.year !== year) continue;
+    const m = pm.month;
     if (r.source !== "scanner") {
       const mm = absByEmpMonth.get(r.employeeId) ?? new Map<number, number>();
       const u = absenceUnits(r.dayType);
@@ -326,14 +294,69 @@ async function buildPreview(year: number, month: number): Promise<PayrollPreview
       monthStats.set(r.employeeId, st);
     }
   }
+  return { absByEmpMonth, monthStats };
+}
+
+/** First payroll month (1-12) of `year` an employee accrues leave in, from their
+ *  date of joining: 1 if they joined before the year, 13 (never) if after it. */
+export function accrualStartMonth(doj: string | null, year: number): number {
+  if (!doj || !/^\d{4}-\d{2}-\d{2}/.test(doj)) return 1;
+  const pm = payrollMonthOf(doj);
+  if (pm.year < year) return 1;
+  if (pm.year > year) return 13;
+  return pm.month;
+}
+
+async function buildPreview(year: number, month: number): Promise<PayrollPreview> {
+  const cycle = payrollCycle(year, month);
+  // Payroll year `year` opens with payroll month 1 (26 Dec of year−1).
+  const yearStart = payrollCycle(year, 1).start;
+
+  const [empRows, recRows, [elType], balRows] = await Promise.all([
+    db
+      .select({
+        id: employeeProfiles.id,
+        code: employeeProfiles.employeeCode,
+        name: users.name,
+        base: employeeProfiles.monthlySalary,
+        insurance: employeeProfiles.insuranceMonthly,
+        professionalTax: employeeProfiles.professionalTax,
+        tds: employeeProfiles.tdsMonthly,
+        doj: employeeProfiles.dateOfJoining,
+      })
+      .from(employeeProfiles)
+      .innerJoin(users, eq(employeeProfiles.userId, users.id))
+      .where(eq(employeeProfiles.status, "active")),
+    // All attendance from the payroll year's start through this payroll month —
+    // needed for the running leave-balance simulation, not just this month.
+    db
+      .select({
+        employeeId: attendanceRecords.employeeId,
+        date: attendanceRecords.date,
+        dayType: attendanceRecords.dayType,
+        isLate: attendanceRecords.isLate,
+        source: attendanceRecords.source,
+        overriddenByUserId: attendanceRecords.overriddenByUserId,
+      })
+      .from(attendanceRecords)
+      .where(and(gte(attendanceRecords.date, yearStart), lte(attendanceRecords.date, cycle.end))),
+    db.select().from(leaveTypes).where(and(eq(leaveTypes.active, true), eq(leaveTypes.accrualMode, "monthly"))).limit(1),
+    db.select({ employeeId: leaveBalances.employeeId, entitlement: leaveBalances.entitlement, carriedForward: leaveBalances.carriedForward }).from(leaveBalances).where(eq(leaveBalances.year, year)),
+  ]);
+
+  const defaultEntitlement = elType ? Number(elType.annualEntitlement) : 18;
+  const balByEmp = new Map(balRows.map((b) => [b.employeeId, b]));
+
+  // Per employee: absence units by payroll month (scanner excluded), plus this
+  // payroll month's present / paid-leave / late tallies for the payslip breakdown.
+  const { absByEmpMonth, monthStats } = tallyByPayrollMonth(recRows, year, month);
 
   const emps: EmpInput[] = empRows.map((e) => {
     const bal = balByEmp.get(e.id);
     const entitlement = bal?.entitlement != null ? Number(bal.entitlement) : defaultEntitlement;
     const monthlyAccrual = entitlement / 12;
     const carryForward = bal ? Number(bal.carriedForward) : 0;
-    const doj = e.doj ?? null;
-    const startMonth = doj && /^\d{4}-\d{2}/.test(doj) && Number(doj.slice(0, 4)) === year ? Number(doj.slice(5, 7)) : 1;
+    const startMonth = accrualStartMonth(e.doj ?? null, year);
     const st = monthStats.get(e.id) ?? { present: 0, paidLeave: 0, late: 0 };
     const lopFromDays = runningMonthLop(absByEmpMonth.get(e.id) ?? new Map(), startMonth, month, monthlyAccrual, carryForward);
     const lopFromLate = lateLopDays(st.late);
@@ -431,7 +454,7 @@ export async function getPayrollRun(user: SessionUser, runId: number): Promise<P
     .where(eq(payslips.runId, runId))
     .orderBy(employeeProfiles.employeeCode);
 
-  const cycle = cycleRange(run.year, run.month, CALENDAR_CYCLE);
+  const cycle = payrollCycle(run.year, run.month);
   const lines: PayslipLine[] = rows.map((r) => ({
     employeeId: r.employeeId,
     employeeCode: r.code,
@@ -602,7 +625,7 @@ export async function getMyPayslips(user: SessionUser): Promise<{ isEmployee: bo
     .orderBy(desc(payrollRuns.year), desc(payrollRuns.month));
 
   const slips: MyPayslip[] = rows.map((r) => {
-    const cycle = cycleRange(r.year, r.month, CALENDAR_CYCLE);
+    const cycle = payrollCycle(r.year, r.month);
     return {
       runId: r.runId,
       employeeName: emp.name,

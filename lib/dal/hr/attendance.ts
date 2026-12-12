@@ -17,6 +17,7 @@ import { UserError } from "@/lib/dal/errors";
 import { getEmployeeForUser } from "./leave";
 import { ATTENDANCE_DAY_TYPES, type AttendanceDayType } from "@/lib/db/enums";
 import { parseBasicWorkDurationReport, type NormalizedDay } from "./parsers/basic-work-duration";
+import { payrollCycle } from "@/lib/hr/payroll-cycle";
 
 // Fallback schedule when an employee has no shift assigned.
 const DEFAULT_SHIFT = { startMin: 600, endMin: 1140, grace: 15, earlyBefore: 60, halfAfter: 180 }; // 10:00–19:00
@@ -270,13 +271,10 @@ export type MonthGridCell = {
 };
 export type MonthGridRow = { employeeId: number; employeeCode: string; name: string; cells: Record<string, MonthGridCell> };
 
-/** Attendance grid for a calendar month (rows = employees, keyed by date). */
+/** Attendance grid for a payroll month, 26th → 25th (rows = employees, keyed by date). */
 export async function getMonthGrid(user: SessionUser, year: number, month: number): Promise<{ days: string[]; rows: MonthGridRow[] }> {
   assertHrAccess(user);
-  const start = `${year}-${String(month).padStart(2, "0")}-01`;
-  const endDate = new Date(Date.UTC(year, month, 0)).getUTCDate();
-  const end = `${year}-${String(month).padStart(2, "0")}-${String(endDate).padStart(2, "0")}`;
-  const days = Array.from({ length: endDate }, (_, i) => `${year}-${String(month).padStart(2, "0")}-${String(i + 1).padStart(2, "0")}`);
+  const { start, end, dates: days } = payrollCycle(year, month);
 
   const emps = await db
     .select({ id: employeeProfiles.id, code: employeeProfiles.employeeCode, name: users.name })
@@ -310,30 +308,13 @@ export async function getMonthGrid(user: SessionUser, year: number, month: numbe
   return { days, rows: [...byEmp.values()] };
 }
 
-export type MyAttendance = {
-  isEmployee: boolean;
-  days: string[];
-  cells: Record<string, MonthGridCell>;
-  summary: { present: number; wfh: number; leave: number; absent: number; lateCount: number; earlyCount: number; lopDays: number };
-};
+type DayRow = Pick<typeof attendanceRecords.$inferSelect, "date" | "dayType" | "isLate" | "lateMinutes" | "isEarlyLeave" | "earlyMinutes" | "lopDays">;
+type AttendanceSummary = { present: number; wfh: number; leave: number; absent: number; lateCount: number; earlyCount: number; lopDays: number };
 
-/** The caller's own attendance for a month + a quick summary. */
-export async function getMyAttendanceMonth(user: SessionUser, year: number, month: number): Promise<MyAttendance> {
-  const me = await getEmployeeForUser(user.id);
-  const start = `${year}-${String(month).padStart(2, "0")}-01`;
-  const endDate = new Date(Date.UTC(year, month, 0)).getUTCDate();
-  const end = `${year}-${String(month).padStart(2, "0")}-${String(endDate).padStart(2, "0")}`;
-  const days = Array.from({ length: endDate }, (_, i) => `${year}-${String(month).padStart(2, "0")}-${String(i + 1).padStart(2, "0")}`);
-  if (!me) return { isEmployee: false, days, cells: {}, summary: { present: 0, wfh: 0, leave: 0, absent: 0, lateCount: 0, earlyCount: 0, lopDays: 0 } };
-
-  const recs = await db
-    .select()
-    .from(attendanceRecords)
-    .where(and(eq(attendanceRecords.employeeId, me.employeeId), gte(attendanceRecords.date, start), lte(attendanceRecords.date, end)))
-    .orderBy(asc(attendanceRecords.date));
-
+/** One employee's day cells + period totals. Pure. */
+export function summarizeDays(recs: DayRow[]): { cells: Record<string, MonthGridCell>; summary: AttendanceSummary } {
   const cells: Record<string, MonthGridCell> = {};
-  const summary = { present: 0, wfh: 0, leave: 0, absent: 0, lateCount: 0, earlyCount: 0, lopDays: 0 };
+  const summary: AttendanceSummary = { present: 0, wfh: 0, leave: 0, absent: 0, lateCount: 0, earlyCount: 0, lopDays: 0 };
   for (const r of recs) {
     const dayType = normalizeCompanyDayType(r.date, r.dayType);
     cells[r.date] = {
@@ -353,6 +334,29 @@ export async function getMyAttendanceMonth(user: SessionUser, year: number, mont
     if (r.isEarlyLeave) summary.earlyCount++;
     summary.lopDays += Number(r.lopDays);
   }
+  return { cells, summary };
+}
+
+export type MyAttendance = {
+  isEmployee: boolean;
+  days: string[];
+  cells: Record<string, MonthGridCell>;
+  summary: AttendanceSummary;
+};
+
+/** The caller's own attendance for a payroll month (26th → 25th) + a quick summary. */
+export async function getMyAttendanceMonth(user: SessionUser, year: number, month: number): Promise<MyAttendance> {
+  const me = await getEmployeeForUser(user.id);
+  const { start, end, dates: days } = payrollCycle(year, month);
+  if (!me) return { isEmployee: false, days, cells: {}, summary: { present: 0, wfh: 0, leave: 0, absent: 0, lateCount: 0, earlyCount: 0, lopDays: 0 } };
+
+  const recs = await db
+    .select()
+    .from(attendanceRecords)
+    .where(and(eq(attendanceRecords.employeeId, me.employeeId), gte(attendanceRecords.date, start), lte(attendanceRecords.date, end)))
+    .orderBy(asc(attendanceRecords.date));
+
+  const { cells, summary } = summarizeDays(recs);
   return { isEmployee: true, days, cells, summary };
 }
 
@@ -616,7 +620,7 @@ export async function listActiveEmployees(user: SessionUser): Promise<{ id: numb
     .orderBy(asc(employeeProfiles.employeeCode));
 }
 
-/** HR view of one employee's month calendar + summary. */
+/** HR view of one employee's payroll-month calendar (26th → 25th) + summary. */
 export async function getEmployeeCalendar(
   user: SessionUser,
   employeeId: number,
@@ -630,35 +634,12 @@ export async function getEmployeeCalendar(
     .innerJoin(users, eq(employeeProfiles.userId, users.id))
     .where(eq(employeeProfiles.id, employeeId))
     .limit(1);
-  const start = `${year}-${String(month).padStart(2, "0")}-01`;
-  const endDate = new Date(Date.UTC(year, month, 0)).getUTCDate();
-  const end = `${year}-${String(month).padStart(2, "0")}-${String(endDate).padStart(2, "0")}`;
-  const days = Array.from({ length: endDate }, (_, i) => `${year}-${String(month).padStart(2, "0")}-${String(i + 1).padStart(2, "0")}`);
+  const { start, end, dates: days } = payrollCycle(year, month);
   const recs = await db
     .select()
     .from(attendanceRecords)
     .where(and(eq(attendanceRecords.employeeId, employeeId), gte(attendanceRecords.date, start), lte(attendanceRecords.date, end)))
     .orderBy(asc(attendanceRecords.date));
-  const cells: Record<string, MonthGridCell> = {};
-  const summary = { present: 0, wfh: 0, leave: 0, absent: 0, lateCount: 0, earlyCount: 0, lopDays: 0 };
-  for (const r of recs) {
-    const dayType = normalizeCompanyDayType(r.date, r.dayType);
-    cells[r.date] = {
-      date: r.date,
-      dayType,
-      isLate: r.isLate,
-      lateMinutes: r.lateMinutes,
-      isEarlyLeave: r.isEarlyLeave,
-      earlyMinutes: r.earlyMinutes,
-      lopDays: Number(r.lopDays),
-    };
-    if (dayType === "office" || dayType === "half-day") summary.present++;
-    else if (dayType === "wfh") summary.wfh++;
-    else if (dayType === "paid-leave" || dayType === "unpaid-leave") summary.leave++;
-    else if (dayType === "absent") summary.absent++;
-    if (r.isLate) summary.lateCount++;
-    if (r.isEarlyLeave) summary.earlyCount++;
-    summary.lopDays += Number(r.lopDays);
-  }
+  const { cells, summary } = summarizeDays(recs);
   return { name: emp?.name ?? "", code: emp?.code ?? "", isEmployee: true, days, cells, summary };
 }

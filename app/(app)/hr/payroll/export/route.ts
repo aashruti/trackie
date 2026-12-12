@@ -2,6 +2,7 @@ import * as XLSX from "xlsx";
 import { auth } from "@/lib/auth/config";
 import { canManageHr } from "@/lib/dal/authz";
 import { previewPayroll, getRunForCycle } from "@/lib/dal/hr/payroll";
+import { formatCycleRange } from "@/lib/hr/payroll-cycle";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -31,7 +32,7 @@ export async function GET(req: Request) {
   const status = saved ? saved.run.status : "preview";
 
   const ws = XLSX.utils.aoa_to_sheet([
-    [`Payroll — ${MONTHS[month - 1]} ${year} (${status})`],
+    [`Payroll — ${MONTHS[month - 1]} ${year}, ${formatCycleRange(year, month)} (${status})`],
     [],
     header,
     ...body,
