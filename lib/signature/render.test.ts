@@ -249,3 +249,12 @@ describe("validateSignature", () => {
     expect(validateSignature({ ...fields, ...patch }).ok).toBe(false);
   });
 });
+
+describe("renderSignatureHtml image sources", () => {
+  it("asks a resolver for each image's src and escapes what it returns", () => {
+    const html = renderSignatureHtml({ ...fields, badge: "ibm-ice" }, (file) => `cid:${file}"x`);
+    expect(html).toContain('src="cid:datagami-logo.png&quot;x"');
+    expect(html).toContain('src="cid:edudron-icon.png&quot;x"');
+    expect(html).toContain('src="cid:ibm-ice.png&quot;x"');
+  });
+});
