@@ -40,6 +40,11 @@ const C = {
   draft: "#DC2626",
 };
 
+/** Width available to the amount in words inside the net-pay box. */
+export const NET_WORDS_WIDTH = CW - 2 * PAD;
+const WORDS_SIZE = 9.5;
+const WORDS_LINE = 13;
+
 const iso = (d: string) =>
   new Date(d + "T00:00:00Z").toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
 const days = (n: number) => String(n);
@@ -160,16 +165,18 @@ export async function renderPayslipPdf(s: PayslipPdfData, opts: { compress?: boo
     y += h + 14;
   }
 
-  // ---- Net pay
-  const netH = 78;
+  // ---- Net pay (the amount in words wraps under its label; paise can make it long)
+  const words = wrapWords(doc, rupeesInWords(s.netPay));
+  const netH = 68 + words.length * WORDS_LINE + 10;
   doc.rect(M, y, CW, netH).fillAndStroke(C.band, C.border);
   doc.font("regular").fontSize(8).fillColor(C.muted).text("EARNED AFTER LOP", M + PAD, y + 12, { characterSpacing: 0.6, lineBreak: false });
   doc.font("semibold").fontSize(11).fillColor(C.text).text(formatInr(s.earnedGross), M + PAD, y + 24, { lineBreak: false });
   doc.font("regular").fontSize(8).fillColor(C.muted).text("NET PAY", M, y + 12, { width: CW - PAD, align: "right", characterSpacing: 0.6, lineBreak: false });
   doc.font("semibold").fontSize(18).fillColor(C.accent).text(formatInr(s.netPay), M, y + 22, { width: CW - PAD, align: "right", lineBreak: false });
   doc.moveTo(M + PAD, y + 48).lineTo(M + CW - PAD, y + 48).lineWidth(0.5).strokeColor(C.border).stroke();
-  doc.font("regular").fontSize(9).fillColor(C.muted).text("Net pay in words: ", M + PAD, y + 56, { continued: true, lineBreak: false })
-    .font("semibold").fillColor(C.text).text(rupeesInWords(s.netPay), { lineBreak: false });
+  doc.font("regular").fontSize(8).fillColor(C.muted).text("NET PAY IN WORDS", M + PAD, y + 56, { characterSpacing: 0.6, lineBreak: false });
+  doc.font("semibold").fontSize(WORDS_SIZE).fillColor(C.text);
+  words.forEach((line, i) => doc.text(line, M + PAD, y + 68 + i * WORDS_LINE, { width: NET_WORDS_WIDTH, lineBreak: false }));
   y += netH + 18;
 
   doc.font("regular").fontSize(8.5).fillColor(C.muted)
@@ -180,6 +187,31 @@ export async function renderPayslipPdf(s: PayslipPdfData, opts: { compress?: boo
 
   doc.end();
   return done;
+}
+
+/** Greedy word wrap at NET_WORDS_WIDTH in the words' font (pdfkit's own wrap needs a flowing layout). */
+function wrapWords(doc: Doc, text: string): string[] {
+  doc.font("semibold").fontSize(WORDS_SIZE);
+  const lines: string[] = [];
+  let line = "";
+  for (const word of text.split(" ")) {
+    const next = line ? `${line} ${word}` : word;
+    if (line && doc.widthOfString(next) > NET_WORDS_WIDTH) {
+      lines.push(line);
+      line = word;
+    } else line = next;
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+/** The lines the amount in words is drawn on, with their widths (for tests). */
+export function measureNetPayWords(netPay: number): { lines: string[]; widths: number[] } {
+  const doc = new PDFDocument({ size: "A4", margin: 0, font: REGULAR });
+  doc.registerFont("semibold", loadAssets().semibold);
+  const lines = wrapWords(doc, rupeesInWords(netPay));
+  doc.font("semibold").fontSize(WORDS_SIZE);
+  return { lines, widths: lines.map((l) => doc.widthOfString(l)) };
 }
 
 function watermark(doc: Doc) {

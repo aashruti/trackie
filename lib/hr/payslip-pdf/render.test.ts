@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { renderPayslipPdf } from "./render";
+import { NET_WORDS_WIDTH, measureNetPayWords, renderPayslipPdf } from "./render";
 import { SAMPLE_PAYSLIP } from "./fixture";
 
 const text = (b: Uint8Array) => Buffer.from(b).toString("latin1");
@@ -31,5 +31,21 @@ describe("renderPayslipPdf", () => {
     expect(draft).toContain("(Payslip DG001 December 2026 \\(DRAFT\\))");
     expect(final).toContain("(Payslip DG001 December 2026)");
     expect(final).not.toContain("DRAFT");
+  });
+
+  describe("net pay in words fits the net-pay box", () => {
+    for (const net of [177777.77, 7777777.77]) {
+      it(`wraps ₹${net} onto lines no wider than the box`, async () => {
+        const { lines, widths } = measureNetPayWords(net);
+        expect(lines.length).toBeGreaterThanOrEqual(1);
+        expect(lines.length).toBeLessThanOrEqual(3);
+        for (const w of widths) expect(w).toBeLessThanOrEqual(NET_WORDS_WIDTH);
+        const pdf = await renderPayslipPdf({ ...SAMPLE_PAYSLIP, netPay: net, draft: true, additions: 1500 });
+        expect(pageCount(pdf)).toBe(1);
+      });
+    }
+    it("needs two lines for ₹77,77,777.77", () => {
+      expect(measureNetPayWords(7777777.77).lines.length).toBe(2);
+    });
   });
 });
