@@ -2,13 +2,15 @@ import { describe, it, expect, afterAll } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { db } from "@/lib/db/client";
 import { users, employeeProfiles, payrollRuns, payslips, auditLog } from "@/lib/db/schema";
+import type { AttendanceDayType, AttendanceSource } from "@/lib/db/enums";
 import {
   computePay,
   runningMonthLop,
   absenceUnits,
   lateLopDays,
   shouldCountLate,
-  cycleRange,
+  tallyByPayrollMonth,
+  accrualStartMonth,
   SALARY_SPLIT,
   DAYS_IN_MONTH,
   generatePayrollRun,
@@ -166,26 +168,70 @@ describe("runningMonthLop — overdraw beyond accumulated leave = LOP", () => {
   });
 });
 
-describe("cycleRange — calendar month vs 26→25 cycle", () => {
-  it("cycleStartDay<=1 → the calendar month", () => {
-    const c = cycleRange(2026, 6, 1);
-    expect(c.start).toBe("2026-06-01");
-    expect(c.end).toBe("2026-06-30");
-    expect(c.dates.length).toBe(30);
-  });
-  it("cycleStartDay=26 → the 26→25 cycle (26 May → 25 Jun)", () => {
-    const c = cycleRange(2026, 6, 26);
-    expect(c.start).toBe("2026-05-26");
-    expect(c.end).toBe("2026-06-25");
-    expect(c.dates.length).toBe(31);
-    expect(c.dates.includes("2026-05-31")).toBe(true);
-    expect(c.dates.includes("2026-06-01")).toBe(true);
+describe("tallyByPayrollMonth — buckets by the 26th → 25th payroll month", () => {
+  const row = (date: string, dayType: AttendanceDayType, extra: Partial<{ isLate: boolean; source: AttendanceSource; overriddenByUserId: number | null }> = {}) => ({
+    employeeId: 1,
+    date,
+    dayType,
+    isLate: false,
+    source: "manual" as AttendanceSource,
+    overriddenByUserId: null,
+    ...extra,
   });
 
-  it("January (26→25) wraps to the previous December", () => {
-    const c = cycleRange(2026, 1, 26);
-    expect(c.start).toBe("2025-12-26");
-    expect(c.end).toBe("2026-01-25");
+  it("the 25th counts in its own month; the 26th in the next", () => {
+    const { absByEmpMonth } = tallyByPayrollMonth(
+      [row("2026-11-25", "absent"), row("2026-11-26", "absent"), row("2026-12-25", "paid-leave")],
+      2026,
+      12,
+    );
+    expect(absByEmpMonth.get(1)?.get(11)).toBe(1); // 25 Nov → November
+    expect(absByEmpMonth.get(1)?.get(12)).toBe(2); // 26 Nov + 25 Dec → December
+  });
+
+  it("present / paid-leave / late tallies cover only the target payroll month", () => {
+    const { monthStats } = tallyByPayrollMonth(
+      [
+        row("2026-11-25", "office", { isLate: true }), // November — excluded
+        row("2026-11-26", "office", { isLate: true }),
+        row("2026-12-01", "half-day"),
+        row("2026-12-10", "paid-leave"),
+        row("2026-12-20", "wfh", { isLate: true, source: "scanner" }), // unreviewed scanner late — not counted
+        row("2026-12-26", "office"), // January 2027 — excluded
+      ],
+      2026,
+      12,
+    );
+    expect(monthStats.get(1)).toEqual({ present: 2.5, paidLeave: 1, late: 1 });
+  });
+
+  it("26–31 December belongs to next year's January, not this year's December", () => {
+    const rows = [row("2026-12-28", "absent")];
+    expect(tallyByPayrollMonth(rows, 2026, 12).absByEmpMonth.get(1)?.get(12)).toBeUndefined();
+    expect(tallyByPayrollMonth(rows, 2027, 1).absByEmpMonth.get(1)?.get(1)).toBe(1);
+  });
+
+  it("scanner rows never draw on the leave balance", () => {
+    const { absByEmpMonth } = tallyByPayrollMonth([row("2026-12-02", "absent", { source: "scanner" })], 2026, 12);
+    expect(absByEmpMonth.get(1)?.get(12)).toBeUndefined();
+  });
+});
+
+describe("accrualStartMonth — date of joining in payroll months", () => {
+  it("joined before the payroll year → accrues from January", () => {
+    expect(accrualStartMonth("2024-03-10", 2026)).toBe(1);
+    expect(accrualStartMonth(null, 2026)).toBe(1);
+  });
+  it("joined on the 26th → accrues from the next payroll month", () => {
+    expect(accrualStartMonth("2026-05-25", 2026)).toBe(5);
+    expect(accrualStartMonth("2026-05-26", 2026)).toBe(6);
+  });
+  it("joined 26–31 Dec → starts in next year's January cycle", () => {
+    expect(accrualStartMonth("2026-12-27", 2026)).toBe(13); // not in 2026's payroll year at all
+    expect(accrualStartMonth("2026-12-27", 2027)).toBe(1);
+  });
+  it("joined in a later year → never accrues this year", () => {
+    expect(accrualStartMonth("2027-03-01", 2026)).toBe(13);
   });
 });
 

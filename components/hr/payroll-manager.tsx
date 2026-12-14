@@ -10,7 +10,6 @@ import type { PayrollPreview, PayrollRunDetail, PayrollRunRow, PayslipLine } fro
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const inr = (n: number) => "₹" + n.toLocaleString("en-IN", { maximumFractionDigits: 2 });
-const iso = (d: string) => new Date(d + "T00:00:00Z").toLocaleDateString("en-GB", { day: "2-digit", month: "short", timeZone: "UTC" });
 
 export function PayrollManager({
   preview,
@@ -67,10 +66,10 @@ export function PayrollManager({
         <div>
           <h2 className="text-xl font-semibold tracking-tight text-text-primary">Payroll</h2>
           <p className="mt-0.5 text-sm text-text-secondary">
-            Cycle {iso(savedRun ? savedRun.run.cycleStart : preview.cycleStart)} – {iso(savedRun ? savedRun.run.cycleEnd : preview.cycleEnd)} · {monthLabel}
+            {monthLabel} payroll · pays for the 26th of the previous month to the 25th
           </p>
         </div>
-        <MonthSwitcher year={year} month={month} />
+        <MonthSwitcher year={year} month={month} payrollCycle />
       </div>
 
       {/* Status + actions */}

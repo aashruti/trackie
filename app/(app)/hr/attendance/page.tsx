@@ -1,11 +1,10 @@
 import { auth } from "@/lib/auth/config";
 import { Topbar } from "@/components/shell/topbar";
+import { currentPayrollMonth, parsePayrollMonthParam, payrollMonthLabel } from "@/lib/hr/payroll-cycle";
 import { getYearContext } from "@/lib/dal/years";
 import { canManageHr } from "@/lib/dal/authz";
 import { getMonthGrid, listActiveEmployees } from "@/lib/dal/hr/attendance";
 import { AttendanceManager } from "@/components/hr/attendance-manager";
-
-const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 export default async function HrAttendancePage({
   searchParams,
@@ -29,10 +28,8 @@ export default async function HrAttendancePage({
   }
 
   const { month } = await searchParams;
-  const now = new Date();
-  const [y, m] = month && /^\d{4}-(0[1-9]|1[0-2])$/.test(month)
-    ? [Number(month.slice(0, 4)), Number(month.slice(5, 7))]
-    : [now.getUTCFullYear(), now.getUTCMonth() + 1];
+  // Payroll month (26th → 25th); defaults to the one containing today.
+  const { year: y, month: m } = parsePayrollMonthParam(month, currentPayrollMonth());
 
   const [grid, employees] = await Promise.all([getMonthGrid(actor, y, m), listActiveEmployees(actor)]);
 
@@ -40,7 +37,7 @@ export default async function HrAttendancePage({
     <>
       <Topbar section="HR" title="Attendance" user={user} years={years} currentYear={YEAR} />
       <main className="mx-auto w-full max-w-[1440px] px-6 py-6">
-        <AttendanceManager grid={grid} employees={employees} year={y} month={m} monthLabel={`${MONTHS[m - 1]} ${y}`} />
+        <AttendanceManager grid={grid} employees={employees} year={y} month={m} monthLabel={payrollMonthLabel(y, m)} />
       </main>
     </>
   );

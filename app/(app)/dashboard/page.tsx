@@ -19,6 +19,7 @@ import { HrDashboard } from "@/components/hr/hr-dashboard";
 import { listPendingRequests } from "@/lib/dal/hr/leave";
 import { getDayAttendance, listActiveEmployees } from "@/lib/dal/hr/attendance";
 import { listPayrollRuns } from "@/lib/dal/hr/payroll";
+import { payrollMonthOf } from "@/lib/hr/payroll-cycle";
 import { DeliveryDashboardPanel } from "@/components/delivery/delivery-dashboard";
 import { getDeliveryDashboard } from "@/lib/dal/delivery/dashboard";
 import type { AttendanceDayType } from "@/lib/db/enums";
@@ -55,9 +56,8 @@ async function HrPanel({ actor }: { actor: SessionUser }) {
     else counts.unmarked++;
   }
 
-  const now = new Date();
-  const pMonth = now.getMonth() + 1;
-  const pYear = now.getFullYear();
+  // Payroll month (26th → 25th) containing today.
+  const { year: pYear, month: pMonth } = payrollMonthOf(today);
   const run = runs.find((r) => r.year === pYear && r.month === pMonth);
   const payroll = run
     ? { state: run.status, employees: run.employees, totalNet: run.totalNet }
