@@ -46,7 +46,7 @@ const days = (n: number) => String(n);
 
 type Doc = PDFKit.PDFDocument;
 
-export async function renderPayslipPdf(s: PayslipPdfData, opts: { compress?: boolean } = {}): Promise<Uint8Array> {
+export async function renderPayslipPdf(s: PayslipPdfData, opts: { compress?: boolean } = {}): Promise<Uint8Array<ArrayBuffer>> {
   const { regular, semibold, logo } = loadAssets();
   const monthName = `${MONTHS_LONG[s.month - 1]} ${s.year}`;
   const doc = new PDFDocument({
@@ -64,7 +64,7 @@ export async function renderPayslipPdf(s: PayslipPdfData, opts: { compress?: boo
   doc.registerFont("semibold", semibold);
 
   const chunks: Buffer[] = [];
-  const done = new Promise<Uint8Array>((resolve, reject) => {
+  const done = new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
     doc.on("data", (c: Buffer) => chunks.push(c));
     doc.on("end", () => resolve(new Uint8Array(Buffer.concat(chunks))));
     doc.on("error", reject);
@@ -206,8 +206,14 @@ function band(doc: Doc, x: number, y: number, w: number, title: string) {
   doc.font("semibold").fontSize(8.5).fillColor(C.text).text(title.toUpperCase(), x + PAD, y + 7, { characterSpacing: 0.6, lineBreak: false });
 }
 function detail(doc: Doc, x: number, y: number, label: string, value: string, tone?: string) {
-  doc.font("regular").fontSize(9.5).fillColor(C.muted).text(label, x + PAD, y, { width: 100, lineBreak: false });
-  doc.font("semibold").fontSize(9.5).fillColor(tone ?? C.text).text(value, x + PAD + 105, y, { width: HALF - 2 * PAD - 105, lineBreak: false, ellipsis: true });
+  const LABEL_W = 95;
+  const width = HALF - 2 * PAD - LABEL_W;
+  doc.font("regular").fontSize(9.5).fillColor(C.muted).text(label, x + PAD, y, { width: LABEL_W, lineBreak: false });
+  // A long name or designation shrinks to fit before it is cut short.
+  let size = 9.5;
+  doc.font("semibold").fontSize(size);
+  while (size > 7 && doc.widthOfString(value) > width) doc.fontSize((size -= 0.5));
+  doc.fillColor(tone ?? C.text).text(value, x + PAD + LABEL_W, y + (9.5 - size) / 2, { width, height: size + 3, ellipsis: true });
 }
 function amountTable(
   doc: Doc, x: number, y: number, rows: [string, number][], slots: number,
