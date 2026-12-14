@@ -51,7 +51,7 @@ export async function previewAttendanceAction(
 
 export async function commitAttendanceAction(
   formData: FormData,
-): Promise<{ ok: true; committed: number; matchedEmployees: number; unmatched: number } | { ok: false; error: string }> {
+): Promise<{ ok: true; committed: number; kept: number; matchedEmployees: number; unmatched: number } | { ok: false; error: string }> {
   try {
     const f = await fileBytes(formData);
     if (!f) return { ok: false, error: "No file selected." };

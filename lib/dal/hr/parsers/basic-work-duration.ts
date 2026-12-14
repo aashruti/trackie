@@ -139,10 +139,16 @@ export function parseBasicWorkDurationReport(buffer: Buffer | ArrayBuffer): Pars
   const days: NormalizedDay[] = [];
   for (let r = 0; r < rows.length; r++) {
     if (!str(cell(rows, r, 0)).startsWith("Emp. Code")) continue;
-    const code = str(cell(rows, r, 2));
+    // Code: the first value after the "Emp. Code:" label, before "Emp. Name:".
+    // Exports differ in where it sits (col 2 in most months, col 3 in August's,
+    // which carries an extra leading column), so don't assume a fixed column.
+    const nameLabelCol = (rows[r] ?? []).findIndex((v) => str(v).startsWith("Emp. Name"));
+    let code = "";
+    for (let c = 1; c < (nameLabelCol >= 0 ? nameLabelCol : (rows[r]?.length ?? 0)); c++) {
+      if (str(cell(rows, r, c))) { code = str(cell(rows, r, c)); break; }
+    }
     // Name: the value after the "Emp. Name:" label cell.
     let name = "";
-    const nameLabelCol = (rows[r] ?? []).findIndex((v) => str(v).startsWith("Emp. Name"));
     if (nameLabelCol >= 0) {
       for (let c = nameLabelCol + 1; c < (rows[r]?.length ?? 0); c++) {
         if (str(cell(rows, r, c))) { name = str(cell(rows, r, c)); break; }

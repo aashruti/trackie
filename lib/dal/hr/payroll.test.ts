@@ -252,7 +252,7 @@ describe("generatePayrollRun / finalizePayrollRun — actor stamping (Task B13)"
       .values({ name: `Payroll Audit Test ${RUN}`, email: `payroll-audit-${RUN}@test.local`, passwordHash: "x", role: "viewer" })
       .returning({ id: users.id });
     userId = u.id;
-    await db.insert(employeeProfiles).values({ userId, employeeCode: `PRT${RUN}`, status: "active", createdBy: ACTOR_A.id, updatedBy: ACTOR_A.id });
+    await db.insert(employeeProfiles).values({ userId, employeeCode: `PRT${RUN}`, status: "active", monthlySalary: "1000", createdBy: ACTOR_A.id, updatedBy: ACTOR_A.id });
 
     const res = await generatePayrollRun(ACTOR_A, YEAR, MONTH);
     runId = res.runId;

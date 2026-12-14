@@ -26,9 +26,28 @@ export async function GET(req: Request) {
     ? saved.totals
     : lines.reduce((t, l) => ({ base: t.base + l.baseSalary, lop: t.lop + l.lopAmount, net: t.net + l.netPay }), { base: 0, lop: 0, net: 0 });
 
-  const header = ["Code", "Employee", "Gross", "Basic (40%)", "HRA (40% of Basic)", "Other allowance", "Per day", "Days worked", "Earned", "LOP days", "Insurance", "Professional tax", "Tax deduction", "Additions", "Net pay"];
-  const body = lines.map((l) => [l.employeeCode, l.name, l.baseSalary, l.basic, l.hra, l.otherAllowance, l.perDay, l.daysWorked, l.earnedGross, l.lopDays, l.insurance, l.professionalTax, l.tds, l.additions, l.netPay]);
-  const totalRow = ["", "TOTAL", totals.base, "", "", "", "", "", "", "", "", "", "", "", totals.net];
+  const header = [
+    "Code", "Employee", "Gross", "Basic (40%)", "HRA (40% of Basic)", "Other allowance", "Per day",
+    "Present days", "Paid leave days", "LOP: leave overdraw", "LOP: late", "LOP: not employed", "LOP days", "Days worked",
+    "Earned", "LOP amount", "Insurance", "Professional tax", "Tax deduction", "Additions", "Net pay",
+    "Leave b/f", "Leave accrued", "Leave absences", "Leave c/f",
+  ];
+  const body = lines.map((l) => {
+    const b = l.breakdown;
+    return [
+      l.employeeCode, l.name, l.baseSalary, l.basic, l.hra, l.otherAllowance, l.perDay,
+      l.presentDays, l.paidLeaveDays, b?.lop.fromDays ?? "", b?.lop.fromLate ?? "", b?.lop.fromNotEmployed ?? "", l.lopDays, l.daysWorked,
+      l.earnedGross, l.lopAmount, l.insurance, l.professionalTax, l.tds, l.additions, l.netPay,
+      b?.leave?.opening ?? "", b?.leave?.accrued ?? "", b?.leave?.absences ?? "", b?.leave?.closing ?? "",
+    ];
+  });
+  const sum = (f: (l: (typeof lines)[number]) => number) => Math.round(lines.reduce((t, l) => t + f(l), 0) * 100) / 100;
+  const totalRow = [
+    "", "TOTAL", totals.base, sum((l) => l.basic), sum((l) => l.hra), sum((l) => l.otherAllowance), "",
+    "", "", "", "", "", sum((l) => l.lopDays), "",
+    sum((l) => l.earnedGross), sum((l) => l.lopAmount), sum((l) => l.insurance), sum((l) => l.professionalTax), sum((l) => l.tds), sum((l) => l.additions), totals.net,
+    "", "", "", "",
+  ];
   const status = saved ? saved.run.status : "preview";
 
   const ws = XLSX.utils.aoa_to_sheet([
@@ -39,7 +58,7 @@ export async function GET(req: Request) {
     [],
     totalRow,
   ]);
-  ws["!cols"] = [{ wch: 8 }, { wch: 22 }, ...Array(13).fill({ wch: 11 })];
+  ws["!cols"] = [{ wch: 8 }, { wch: 22 }, ...Array(header.length - 2).fill({ wch: 11 })];
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, `${MONTHS[month - 1]} ${year}`);
   const buf: Buffer = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });

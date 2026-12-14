@@ -10,6 +10,7 @@ import {
   updateEmployeeAction,
   setEmployeeStatusAction,
 } from "@/app/(app)/hr/employees/actions";
+import { parseRupees } from "@/lib/hr/rupee-input";
 
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -212,6 +213,7 @@ function ProfileDrawer({
   const [professionalTax, setProfessionalTax] = useState(String(row?.professionalTax ?? 200));
   const [shiftId, setShiftId] = useState<number | "">(row?.shiftId ?? "");
   const [dateOfJoining, setDateOfJoining] = useState(row?.dateOfJoining ?? "");
+  const [dateOfLeaving, setDateOfLeaving] = useState(row?.dateOfLeaving ?? "");
   const [weeklyOffDay, setWeeklyOffDay] = useState(row?.weeklyOffDay ?? 0);
   const [wfhDay, setWfhDay] = useState<number | "">(row?.wfhDay ?? "");
   const [dob, setDob] = useState(row?.dob ?? "");
@@ -239,17 +241,34 @@ function ProfileDrawer({
         return;
       }
     }
+    // Refuse amounts we can't read rather than silently saving ₹0.
+    const money: Record<string, number | null> = {
+      "Monthly salary": parseRupees(monthlySalary),
+      Insurance: parseRupees(insuranceMonthly),
+      TDS: parseRupees(tdsMonthly),
+      "Professional tax": parseRupees(professionalTax),
+    };
+    const bad = Object.entries(money).find(([, v]) => v === null);
+    if (bad) {
+      setError(`${bad[0]}: enter an amount in rupees, like 65000 or 65,000.`);
+      return;
+    }
+    if (dateOfJoining && dateOfLeaving && dateOfLeaving < dateOfJoining) {
+      setError("Date of leaving can't be before the date of joining.");
+      return;
+    }
     const input: EmployeeInput = {
       employeeCode: employeeCode.trim(),
       altCodes: altCodes.split(",").map((s) => s.trim()).filter(Boolean),
       biometricId: biometricId.trim() || null,
       designation: designation.trim() || null,
-      monthlySalary: Number(monthlySalary) || 0,
-      insuranceMonthly: Number(insuranceMonthly) || 0,
-      tdsMonthly: Number(tdsMonthly) || 0,
-      professionalTax: professionalTax === "" ? 0 : Number(professionalTax) || 0,
+      monthlySalary: money["Monthly salary"]!,
+      insuranceMonthly: money.Insurance!,
+      tdsMonthly: money.TDS!,
+      professionalTax: money["Professional tax"]!,
       shiftId: shiftId === "" ? null : Number(shiftId),
       dateOfJoining: dateOfJoining || null,
+      dateOfLeaving: dateOfLeaving || null,
       weeklyOffDay: Number(weeklyOffDay),
       wfhDay: wfhDay === "" ? null : Number(wfhDay),
       dob: dob || null,
@@ -401,8 +420,8 @@ function ProfileDrawer({
           </Field>
 
           <div className="grid grid-cols-2 gap-3">
-            <Field label="Monthly salary — gross (₹)">
-              <input value={monthlySalary} onChange={(e) => setMonthlySalary(e.target.value)} inputMode="numeric" placeholder="65000" className={`${inputCls} tabular`} />
+            <Field label="Monthly salary — gross (₹)" hint="Leave blank for someone who isn't paid through payroll.">
+              <input value={monthlySalary} onChange={(e) => setMonthlySalary(e.target.value)} inputMode="decimal" placeholder="65000" className={`${inputCls} tabular`} />
             </Field>
             <Field label="Shift">
               <select value={shiftId} onChange={(e) => setShiftId(e.target.value === "" ? "" : Number(e.target.value))} className={inputCls}>
@@ -426,9 +445,12 @@ function ProfileDrawer({
             </Field>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-3 gap-3">
             <Field label="Date of joining">
               <input type="date" value={dateOfJoining ?? ""} onChange={(e) => setDateOfJoining(e.target.value)} className={inputCls} />
+            </Field>
+            <Field label="Date of leaving" hint="Last working day. Paid up to this date.">
+              <input type="date" value={dateOfLeaving ?? ""} min={dateOfJoining || undefined} onChange={(e) => setDateOfLeaving(e.target.value)} className={inputCls} />
             </Field>
             <Field label="Date of birth">
               <input type="date" value={dob} onChange={(e) => setDob(e.target.value)} className={inputCls} />

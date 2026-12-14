@@ -414,6 +414,8 @@ export const employeeProfiles = pgTable("employee_profiles", {
   biometricId: text("biometric_id"),
   designation: text("designation"),
   dateOfJoining: date("date_of_joining"),
+  // Last working day of a leaver; payroll pays through this date, then stops.
+  dateOfLeaving: date("date_of_leaving"),
   monthlySalary: numeric("monthly_salary").notNull().default("0"), // gross
   // Monthly deductions applied on payslips (₹200 PT default = Maharashtra rate).
   insuranceMonthly: numeric("insurance_monthly").notNull().default("0"),

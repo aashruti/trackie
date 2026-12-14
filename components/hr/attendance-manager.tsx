@@ -393,7 +393,7 @@ function UploadPanel() {
     startTransition(async () => {
       const res = await commitAttendanceAction(fd);
       if (!res.ok) { setError(res.error); return; }
-      setDone(`Committed ${res.committed} day records for ${res.matchedEmployees} employees${res.unmatched ? ` · ${res.unmatched} unmatched device codes skipped` : ""}.`);
+      setDone(`Committed ${res.committed} day records for ${res.matchedEmployees} employees${res.kept ? ` · kept ${res.kept} day${res.kept === 1 ? "" : "s"} already marked by HR, leave or import` : ""}${res.unmatched ? ` · ${res.unmatched} unmatched device codes skipped` : ""}.`);
       setPreview(null);
       fileRef.current = null;
       if (inputRef.current) inputRef.current.value = "";
