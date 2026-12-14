@@ -12,15 +12,15 @@ export default async function MyPayslipsPage() {
   const { currentYear: YEAR, years } = await getYearContext();
   const actor = { id: Number(user.id), roles: user.roles };
 
-  await getOrCreateEmployeeForUser(actor.id);
+  const self = await getOrCreateEmployeeForUser(actor.id);
   const { isEmployee, slips } = await getMyPayslips(actor);
-  if (!isEmployee) redirect("/dashboard");
+  if (!isEmployee || !self) redirect("/dashboard");
 
   return (
     <>
       <Topbar section="Me" title="My payslips" user={user} years={years} currentYear={YEAR} />
       <main className="mx-auto w-full max-w-[1100px] px-6 py-6">
-        <MyPayslipsView slips={slips} />
+        <MyPayslipsView slips={slips} employeeId={self.employeeId} />
       </main>
     </>
   );
