@@ -41,6 +41,21 @@ describe("employmentInCycle / payrollEligibility — joiners and leavers", () =>
     expect(employmentInCycle("2025-04-01", "2026-12-05", DEC_2026)).toEqual({ employedDays: 10, notEmployedDays: 20 });
     expect(employmentInCycle("2026-11-26", null, DEC_2026).notEmployedDays).toBe(0);
   });
+  it("pays the days employed on the 30-day basis, whatever the month's length", () => {
+    const NOV_2026 = payrollCycle(2026, 11).dates; // 26 Oct – 25 Nov, 31 days
+    const MAR_2027 = payrollCycle(2027, 3).dates; // 26 Feb – 25 Mar 2027, 28 days
+    expect(NOV_2026).toHaveLength(31);
+    expect(MAR_2027).toHaveLength(28);
+    // Joined 11 Nov: on the rolls 15 days → paid 15, so 15 LOP (not 31 − 15 = 16).
+    expect(employmentInCycle("2026-11-11", null, NOV_2026)).toEqual({ employedDays: 15, notEmployedDays: 15 });
+    // Left 10 Mar 2027: on the rolls 13 days → paid 13, so 17 LOP (not 28 − 13 = 15).
+    expect(employmentInCycle(null, "2027-03-10", MAR_2027)).toEqual({ employedDays: 13, notEmployedDays: 17 });
+    // A full month is never docked, long or short.
+    expect(employmentInCycle(null, null, NOV_2026).notEmployedDays).toBe(0);
+    expect(employmentInCycle(null, null, MAR_2027).notEmployedDays).toBe(0);
+    // On the rolls 30 of 31 days → a full 30 days' pay.
+    expect(employmentInCycle("2026-10-27", null, NOV_2026).notEmployedDays).toBe(0);
+  });
   const base = { status: "active" as const, doj: null, dol: null, gross: 30000 };
   it("joins after the month / left before it → not on payroll, silently", () => {
     expect(payrollEligibility({ ...base, doj: "2026-12-26" }, DEC_2026)).toEqual({ include: false, reason: null });

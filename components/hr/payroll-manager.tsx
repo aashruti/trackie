@@ -267,7 +267,7 @@ function BreakdownModal({ line, onClose }: { line: PayslipLine; onClose: () => v
             <Row k="Paid leave days" v={String(b.paidLeaveDays)} />
             <Row k="LOP from unpaid days (unpaid/½/HR-marked)" v={String(b.lop.fromDays)} />
             <Row k={`Late penalty (${b.lateCount} late${b.lateCount === 1 ? "" : "s"}; >3 → ½ day each)`} v={String(b.lop.fromLate)} />
-            {(b.lop.fromNotEmployed ?? 0) > 0 && <Row k="Before joining / after leaving" v={String(b.lop.fromNotEmployed)} />}
+            {(b.lop.fromNotEmployed ?? 0) > 0 && <Row k="Not employed (of 30 days)" v={String(b.lop.fromNotEmployed)} />}
             <Row k="Total LOP days" v={String(b.lop.total)} strong />
             {b.leave && (
               <>

@@ -218,14 +218,22 @@ export function runningMonthLop(
 }
 
 /** Days of a payroll month an employee was on the rolls: from date of joining
- *  through date of leaving (both inclusive; null = open-ended). */
+ *  through date of leaving (both inclusive; null = open-ended).
+ *
+ *  `notEmployedDays` is the loss of pay for the rest, on the same 30-day basis
+ *  as everything else: someone on the rolls for N days of a part month is paid
+ *  for N days (at most 30). Payroll months run 28–31 calendar days, so taking
+ *  the calendar days outside employment off 30 would under-pay a joiner in a
+ *  31-day month and over-pay one in a 28-day month. A full month is never
+ *  docked, whatever its length. */
 export function employmentInCycle(
   doj: string | null,
   dol: string | null,
   dates: string[],
 ): { employedDays: number; notEmployedDays: number } {
   const employedDays = dates.filter((d) => (!doj || d >= doj) && (!dol || d <= dol)).length;
-  return { employedDays, notEmployedDays: dates.length - employedDays };
+  const notEmployedDays = employedDays >= dates.length ? 0 : DAYS_IN_MONTH - Math.min(DAYS_IN_MONTH, employedDays);
+  return { employedDays, notEmployedDays };
 }
 
 /** Whether a profile belongs on this payroll month, and if not, whether HR
