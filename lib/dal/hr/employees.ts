@@ -27,6 +27,7 @@ export type RosterRow = {
   tdsMonthly: number;
   professionalTax: number;
   dateOfJoining: string | null;
+  dateOfLeaving: string | null;
   weeklyOffDay: number | null;
   wfhDay: number | null;
   dob: string | null;
@@ -67,6 +68,7 @@ export async function listEmployees(user: SessionUser): Promise<RosterRow[]> {
       tdsMonthly: employeeProfiles.tdsMonthly,
       professionalTax: employeeProfiles.professionalTax,
       dateOfJoining: employeeProfiles.dateOfJoining,
+      dateOfLeaving: employeeProfiles.dateOfLeaving,
       weeklyOffDay: employeeProfiles.weeklyOffDay,
       wfhDay: employeeProfiles.wfhDay,
       dob: employeeProfiles.dob,
@@ -128,6 +130,7 @@ export type EmployeeInput = {
   biometricId?: string | null;
   designation?: string | null;
   dateOfJoining?: string | null;
+  dateOfLeaving?: string | null;
   monthlySalary?: number;
   insuranceMonthly?: number;
   tdsMonthly?: number;
@@ -148,7 +151,14 @@ export type NewEmployeeIdentity = {
   password: string;
 };
 
-function validateEmployeeInput(input: EmployeeInput): void {
+/** A real calendar date in YYYY-MM-DD form (rejects 2026-02-30). */
+export function isIsoDate(v: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const d = new Date(v + "T00:00:00Z");
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+}
+
+export function validateEmployeeInput(input: EmployeeInput): void {
   if (!input.employeeCode.trim()) throw new UserError("Roster code is required.");
   const money = {
     "monthly salary": input.monthlySalary ?? 0,
@@ -158,6 +168,12 @@ function validateEmployeeInput(input: EmployeeInput): void {
   };
   for (const [label, value] of Object.entries(money)) {
     if (!Number.isFinite(value) || value < 0) throw new UserError(`Enter a valid non-negative ${label}.`);
+  }
+  for (const [label, value] of [["date of joining", input.dateOfJoining], ["date of leaving", input.dateOfLeaving], ["date of birth", input.dob]] as const) {
+    if (value != null && value !== "" && !isIsoDate(value)) throw new UserError(`Enter a valid ${label}.`);
+  }
+  if (input.dateOfJoining && input.dateOfLeaving && input.dateOfLeaving < input.dateOfJoining) {
+    throw new UserError("Date of leaving can't be before the date of joining.");
   }
   for (const [label, value] of [["weekly off", input.weeklyOffDay], ["WFH day", input.wfhDay]] as const) {
     if (value != null && (!Number.isInteger(value) || value < 0 || value > 6)) {
@@ -187,6 +203,7 @@ export async function enableEmployee(
         biometricId: input.biometricId ?? null,
         designation: input.designation?.trim() || null,
         dateOfJoining: input.dateOfJoining ?? null,
+        dateOfLeaving: input.dateOfLeaving ?? null,
         monthlySalary: String(input.monthlySalary ?? 0),
         insuranceMonthly: String(input.insuranceMonthly ?? 0),
         tdsMonthly: String(input.tdsMonthly ?? 0),
@@ -280,6 +297,7 @@ export async function updateEmployee(
       biometricId: input.biometricId ?? null,
       designation: input.designation?.trim() || null,
       dateOfJoining: input.dateOfJoining ?? null,
+      dateOfLeaving: input.dateOfLeaving ?? null,
       monthlySalary: String(input.monthlySalary ?? 0),
       insuranceMonthly: String(input.insuranceMonthly ?? 0),
       tdsMonthly: String(input.tdsMonthly ?? 0),

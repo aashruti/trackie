@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, desc, eq, gte, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNull, lte, or, sql } from "drizzle-orm";
 import { db } from "@/lib/db/client";
 import { attendanceRecords, employeeProfiles, leaveBalances, leaveTypes, payrollRuns, payslips, users } from "@/lib/db/schema";
 import { assertHrAccess, type SessionUser } from "@/lib/dal/authz";
@@ -88,7 +88,12 @@ export type PayslipBreakdown = {
   daysInMonth: number;
   presentDays: number;
   paidLeaveDays: number;
-  lop: { fromDays: number; fromLate: number; total: number };
+  // fromNotEmployed: days of the payroll month before joining / after leaving.
+  // Optional: payslips saved before it existed don't carry it.
+  lop: { fromDays: number; fromLate: number; fromNotEmployed?: number; total: number };
+  employedDays?: number;
+  // Earned-leave running balance for this payroll month (opening → closing).
+  leave?: LeaveMonth;
   lateCount: number;
   daysWorked: number;
   earnedGross: number;
@@ -132,6 +137,11 @@ export type PayrollPreview = {
   cycleEnd: string;
   lines: PayslipLine[];
   totals: { base: number; lop: number; net: number };
+  // Employed this payroll month but left off payroll: no gross salary set.
+  excluded: { employeeId: number; employeeCode: string; name: string; reason: string }[];
+  // Scanner absences / half-days / lates HR hasn't reviewed yet — they do not
+  // affect pay until accepted (or re-marked) by HR.
+  unreviewedScanner: { employeeId: number; employeeCode: string; name: string; absenceDays: number; lates: number }[];
 };
 
 // Payroll runs on Datagami's 26th → 25th payroll month (lib/hr/payroll-cycle.ts).
@@ -155,14 +165,48 @@ export function absenceUnits(dayType: AttendanceDayType): number {
 export const FREE_LATES_PER_MONTH = 3;
 export const lateLopDays = (lateCount: number) => Math.max(0, lateCount - FREE_LATES_PER_MONTH) * 0.5;
 
-/** Raw scanner late flags count only after HR has explicitly confirmed them. */
-export function shouldCountLate(source: AttendanceSource, overriddenByUserId: number | null): boolean {
+/** A day counts toward pay once a person stands behind it: any manual, leave or
+ *  imported row, or a scanner row HR has reviewed (edited or accepted, which
+ *  stamps `overridden_by_user_id`). Raw scanner absences and lates don't. */
+export function isReviewedForPay(source: AttendanceSource, overriddenByUserId: number | null): boolean {
   return source !== "scanner" || overriddenByUserId != null;
 }
+/** Raw scanner late flags count only after HR has explicitly confirmed them. */
+export const shouldCountLate = isReviewedForPay;
 
-/** Running-balance loss-of-pay for `targetMonth`: leave accrues `monthlyAccrual`
- *  each month and accumulates; that month's absences draw it down; any overdraw is
- *  the month's LOP and floors the balance at 0 (no negative carry to next month). */
+export type LeaveMonth = { opening: number; accrued: number; absences: number; closing: number };
+
+/** Running Earned-leave balance for `targetMonth` (payroll months 1-12): leave
+ *  accrues `monthlyAccrual` each month and accumulates; that month's absences
+ *  draw it down; any overdraw is the month's LOP and floors the balance at 0 (no
+ *  negative carry to next month). Also returns the balance brought forward into
+ *  the month (opening) and carried out of it (closing), for HR to check against
+ *  the accountant's figures. */
+export function runningMonthLeave(
+  absencesByMonth: Map<number, number>,
+  startMonth: number,
+  targetMonth: number,
+  monthlyAccrual: number,
+  carryForward: number,
+): { lop: number; leave: LeaveMonth } {
+  const none = { lop: 0, leave: { opening: 0, accrued: 0, absences: 0, closing: 0 } };
+  if (targetMonth < startMonth) return none; // not yet employed
+  let balance = carryForward;
+  for (let m = startMonth; m <= targetMonth; m++) {
+    const opening = balance;
+    // Accrue unrounded so odd entitlements (e.g. 20/yr → 1.666…/mo) don't drift.
+    balance += monthlyAccrual;
+    const abs = absencesByMonth.get(m) ?? 0;
+    const over = abs > balance ? round2(abs - balance) : 0;
+    balance = over > 0 ? 0 : balance - abs;
+    if (m === targetMonth) {
+      return { lop: over, leave: { opening: round2(opening), accrued: round2(monthlyAccrual), absences: abs, closing: round2(balance) } };
+    }
+  }
+  return none;
+}
+
+/** Loss-of-pay days for `targetMonth` from the running leave balance. */
 export function runningMonthLop(
   absencesByMonth: Map<number, number>,
   startMonth: number,
@@ -170,17 +214,33 @@ export function runningMonthLop(
   monthlyAccrual: number,
   carryForward: number,
 ): number {
-  if (targetMonth < startMonth) return 0; // not yet employed
-  let balance = carryForward;
-  for (let m = startMonth; m <= targetMonth; m++) {
-    // Accrue unrounded so odd entitlements (e.g. 20/yr → 1.666…/mo) don't drift.
-    balance += monthlyAccrual;
-    const abs = absencesByMonth.get(m) ?? 0;
-    const over = abs > balance ? round2(abs - balance) : 0;
-    balance = over > 0 ? 0 : balance - abs;
-    if (m === targetMonth) return over;
-  }
-  return 0;
+  return runningMonthLeave(absencesByMonth, startMonth, targetMonth, monthlyAccrual, carryForward).lop;
+}
+
+/** Days of a payroll month an employee was on the rolls: from date of joining
+ *  through date of leaving (both inclusive; null = open-ended). */
+export function employmentInCycle(
+  doj: string | null,
+  dol: string | null,
+  dates: string[],
+): { employedDays: number; notEmployedDays: number } {
+  const employedDays = dates.filter((d) => (!doj || d >= doj) && (!dol || d <= dol)).length;
+  return { employedDays, notEmployedDays: dates.length - employedDays };
+}
+
+/** Whether a profile belongs on this payroll month, and if not, whether HR
+ *  should be told (`reason`) or it is simply out of scope (`reason` null). */
+export function payrollEligibility(
+  e: { status: "active" | "inactive"; doj: string | null; dol: string | null; gross: number },
+  dates: string[],
+): { include: true; employedDays: number; notEmployedDays: number } | { include: false; reason: string | null } {
+  // Deactivated with no leaving date: we can't tell when they stopped — keep
+  // the old behaviour (off payroll). With a leaving date, pay the final month.
+  if (e.status !== "active" && !e.dol) return { include: false, reason: null };
+  const emp = employmentInCycle(e.doj, e.dol, dates);
+  if (emp.employedDays === 0) return { include: false, reason: null };
+  if (!(e.gross > 0)) return { include: false, reason: "No gross salary set" };
+  return { include: true, ...emp };
 }
 
 type EmpInput = {
@@ -191,9 +251,12 @@ type EmpInput = {
   insurance: number;
   professionalTax: number;
   tds: number;
-  lopDays: number; // total LOP days for the month = lopFromDays + lopFromLate
+  lopDays: number; // total LOP days = lopFromDays + lopFromLate + lopFromNotEmployed
   lopFromDays: number; // leave-overdraw LOP (running balance)
   lopFromLate: number; // late-coming penalty (0.5/day beyond the free allowance)
+  lopFromNotEmployed?: number; // days of the payroll month before joining / after leaving
+  employedDays?: number;
+  leave?: LeaveMonth;
   presentDays: number;
   paidLeaveDays: number;
   lateCount: number;
@@ -211,7 +274,9 @@ export function computeLines(emps: EmpInput[]): PayslipLine[] {
         daysInMonth: DAYS_IN_MONTH,
         presentDays: e.presentDays,
         paidLeaveDays: e.paidLeaveDays,
-        lop: { fromDays: e.lopFromDays, fromLate: e.lopFromLate, total: e.lopDays },
+        lop: { fromDays: e.lopFromDays, fromLate: e.lopFromLate, fromNotEmployed: e.lopFromNotEmployed ?? 0, total: e.lopDays },
+        employedDays: e.employedDays,
+        leave: e.leave,
         lateCount: e.lateCount,
         daysWorked: pay.daysWorked,
         earnedGross: pay.earnedGross,
@@ -261,8 +326,8 @@ type AttendanceTally = {
 type MonthStats = { present: number; paidLeave: number; late: number };
 
 /** Bucket a payroll year's attendance by PAYROLL month (26th → 25th):
- *  - absence units per employee per payroll month (scanner rows excluded: they
- *    only count once HR has reviewed them into manual/import rows), and
+ *  - absence units per employee per payroll month (raw scanner rows excluded:
+ *    they count only once HR has reviewed them — re-marked or accepted), and
  *  - the target month's present / paid-leave / confirmed-late tallies.
  *  Rows outside payroll `year` are ignored. No DB access. */
 export function tallyByPayrollMonth(
@@ -276,7 +341,7 @@ export function tallyByPayrollMonth(
     const pm = payrollMonthOf(r.date);
     if (pm.year !== year) continue;
     const m = pm.month;
-    if (r.source !== "scanner") {
+    if (isReviewedForPay(r.source, r.overriddenByUserId)) {
       const mm = absByEmpMonth.get(r.employeeId) ?? new Map<number, number>();
       const u = absenceUnits(r.dayType);
       if (u > 0) mm.set(m, round2((mm.get(m) ?? 0) + u));
@@ -313,20 +378,24 @@ async function buildPreview(year: number, month: number): Promise<PayrollPreview
   const yearStart = payrollCycle(year, 1).start;
 
   const [empRows, recRows, [elType], balRows] = await Promise.all([
+    // Active profiles, plus leavers whose last day falls in or after this month
+    // (their final month is paid pro-rata even though they're deactivated).
     db
       .select({
         id: employeeProfiles.id,
         code: employeeProfiles.employeeCode,
         name: users.name,
+        status: employeeProfiles.status,
         base: employeeProfiles.monthlySalary,
         insurance: employeeProfiles.insuranceMonthly,
         professionalTax: employeeProfiles.professionalTax,
         tds: employeeProfiles.tdsMonthly,
         doj: employeeProfiles.dateOfJoining,
+        dol: employeeProfiles.dateOfLeaving,
       })
       .from(employeeProfiles)
       .innerJoin(users, eq(employeeProfiles.userId, users.id))
-      .where(eq(employeeProfiles.status, "active")),
+      .where(or(eq(employeeProfiles.status, "active"), gte(employeeProfiles.dateOfLeaving, cycle.start))),
     // All attendance from the payroll year's start through this payroll month —
     // needed for the running leave-balance simulation, not just this month.
     db
@@ -340,25 +409,62 @@ async function buildPreview(year: number, month: number): Promise<PayrollPreview
       })
       .from(attendanceRecords)
       .where(and(gte(attendanceRecords.date, yearStart), lte(attendanceRecords.date, cycle.end))),
-    db.select().from(leaveTypes).where(and(eq(leaveTypes.active, true), eq(leaveTypes.accrualMode, "monthly"))).limit(1),
-    db.select({ employeeId: leaveBalances.employeeId, entitlement: leaveBalances.entitlement, carriedForward: leaveBalances.carriedForward }).from(leaveBalances).where(eq(leaveBalances.year, year)),
+    db.select().from(leaveTypes).where(and(eq(leaveTypes.active, true), eq(leaveTypes.accrualMode, "monthly"))).orderBy(asc(leaveTypes.id)).limit(1),
+    db
+      .select({ employeeId: leaveBalances.employeeId, leaveTypeId: leaveBalances.leaveTypeId, entitlement: leaveBalances.entitlement, carriedForward: leaveBalances.carriedForward })
+      .from(leaveBalances)
+      .where(eq(leaveBalances.year, year)),
   ]);
 
   const defaultEntitlement = elType ? Number(elType.annualEntitlement) : 18;
-  const balByEmp = new Map(balRows.map((b) => [b.employeeId, b]));
+  // Only the accruing (Earned) leave type's row drives the running balance.
+  const balByEmp = new Map(balRows.filter((b) => !elType || b.leaveTypeId === elType.id).map((b) => [b.employeeId, b]));
 
-  // Per employee: absence units by payroll month (scanner excluded), plus this
+  // Decide who is on this month's payroll, and how many days they were employed.
+  const excluded: PayrollPreview["excluded"] = [];
+  const onPayroll: { e: (typeof empRows)[number]; employedDays: number; notEmployedDays: number }[] = [];
+  for (const e of empRows) {
+    const elig = payrollEligibility({ status: e.status, doj: e.doj, dol: e.dol, gross: Number(e.base) }, cycle.dates);
+    if (elig.include) onPayroll.push({ e, employedDays: elig.employedDays, notEmployedDays: elig.notEmployedDays });
+    else if (elig.reason) excluded.push({ employeeId: e.id, employeeCode: e.code, name: e.name, reason: elig.reason });
+  }
+
+  // Ignore attendance outside each person's employment (before joining, after
+  // leaving): those days are already unpaid via the not-employed LOP.
+  const window = new Map(empRows.map((e) => [e.id, e]));
+  const inWindow = recRows.filter((r) => {
+    const e = window.get(r.employeeId);
+    return !!e && (!e.doj || r.date >= e.doj) && (!e.dol || r.date <= e.dol);
+  });
+
+  // Per employee: absence units by payroll month (raw scanner excluded), plus this
   // payroll month's present / paid-leave / late tallies for the payslip breakdown.
-  const { absByEmpMonth, monthStats } = tallyByPayrollMonth(recRows, year, month);
+  const { absByEmpMonth, monthStats } = tallyByPayrollMonth(inWindow, year, month);
 
-  const emps: EmpInput[] = empRows.map((e) => {
+  // Scanner exceptions in this month that HR hasn't reviewed (don't affect pay yet).
+  const pendingByEmp = new Map<number, { absenceDays: number; lates: number }>();
+  for (const r of inWindow) {
+    if (r.date < cycle.start || isReviewedForPay(r.source, r.overriddenByUserId)) continue;
+    const u = absenceUnits(r.dayType);
+    if (!u && !r.isLate) continue;
+    const p = pendingByEmp.get(r.employeeId) ?? { absenceDays: 0, lates: 0 };
+    p.absenceDays = round2(p.absenceDays + u);
+    if (r.isLate) p.lates += 1;
+    pendingByEmp.set(r.employeeId, p);
+  }
+  const unreviewedScanner: PayrollPreview["unreviewedScanner"] = onPayroll
+    .filter(({ e }) => pendingByEmp.has(e.id))
+    .map(({ e }) => ({ employeeId: e.id, employeeCode: e.code, name: e.name, ...pendingByEmp.get(e.id)! }))
+    .sort((a, b) => a.employeeCode.localeCompare(b.employeeCode));
+
+  const emps: EmpInput[] = onPayroll.map(({ e, employedDays, notEmployedDays }) => {
     const bal = balByEmp.get(e.id);
     const entitlement = bal?.entitlement != null ? Number(bal.entitlement) : defaultEntitlement;
     const monthlyAccrual = entitlement / 12;
     const carryForward = bal ? Number(bal.carriedForward) : 0;
     const startMonth = accrualStartMonth(e.doj ?? null, year);
     const st = monthStats.get(e.id) ?? { present: 0, paidLeave: 0, late: 0 };
-    const lopFromDays = runningMonthLop(absByEmpMonth.get(e.id) ?? new Map(), startMonth, month, monthlyAccrual, carryForward);
+    const { lop: lopFromDays, leave } = runningMonthLeave(absByEmpMonth.get(e.id) ?? new Map(), startMonth, month, monthlyAccrual, carryForward);
     const lopFromLate = lateLopDays(st.late);
     return {
       id: e.id,
@@ -368,9 +474,12 @@ async function buildPreview(year: number, month: number): Promise<PayrollPreview
       insurance: Number(e.insurance),
       professionalTax: Number(e.professionalTax),
       tds: Number(e.tds),
-      lopDays: round2(lopFromDays + lopFromLate),
+      lopDays: round2(lopFromDays + lopFromLate + notEmployedDays),
       lopFromDays,
       lopFromLate,
+      lopFromNotEmployed: notEmployedDays,
+      employedDays,
+      leave,
       presentDays: st.present,
       paidLeaveDays: st.paidLeave,
       lateCount: st.late,
@@ -382,7 +491,17 @@ async function buildPreview(year: number, month: number): Promise<PayrollPreview
     (t, l) => ({ base: t.base + l.baseSalary, lop: t.lop + l.lopAmount, net: t.net + l.netPay }),
     { base: 0, lop: 0, net: 0 },
   );
-  return { year, month, cycleStart: cycle.start, cycleEnd: cycle.end, lines, totals: { base: round2(totals.base), lop: round2(totals.lop), net: round2(totals.net) } };
+  excluded.sort((a, b) => a.employeeCode.localeCompare(b.employeeCode));
+  return {
+    year,
+    month,
+    cycleStart: cycle.start,
+    cycleEnd: cycle.end,
+    lines,
+    totals: { base: round2(totals.base), lop: round2(totals.lop), net: round2(totals.net) },
+    excluded,
+    unreviewedScanner,
+  };
 }
 
 /** Live preview for a cycle (does not persist). */
@@ -547,6 +666,31 @@ export async function generatePayrollRun(user: SessionUser, year: number, month:
     );
   }
   return { runId: runId!, employees: preview.lines.length };
+}
+
+/** HR accepts this payroll month's scanner marks as reviewed, so its absences,
+ *  half-days and lates start counting toward pay. Stamps
+ *  `overridden_by_user_id` on still-unreviewed scanner rows (which also protects
+ *  them from being overwritten by a later scanner upload). Refused once the
+ *  month's payroll is finalized. */
+export async function acceptScannerDays(user: SessionUser, year: number, month: number): Promise<{ accepted: number }> {
+  assertHrAccess(user);
+  if (!Number.isInteger(month) || month < 1 || month > 12) throw new UserError("Invalid month.");
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) throw new UserError("Invalid year.");
+  const [run] = await db.select({ status: payrollRuns.status }).from(payrollRuns).where(and(eq(payrollRuns.month, month), eq(payrollRuns.year, year))).limit(1);
+  if (run?.status === "finalized") throw new UserError("This month's payroll is finalized; its attendance can't be accepted now.");
+  const cycle = payrollCycle(year, month);
+  const rows = await db
+    .update(attendanceRecords)
+    .set({ overriddenByUserId: user.id, updatedBy: user.id })
+    .where(and(
+      eq(attendanceRecords.source, "scanner"),
+      isNull(attendanceRecords.overriddenByUserId),
+      gte(attendanceRecords.date, cycle.start),
+      lte(attendanceRecords.date, cycle.end),
+    ))
+    .returning({ id: attendanceRecords.id });
+  return { accepted: rows.length };
 }
 
 /** Lock a draft run. */

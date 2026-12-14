@@ -6,6 +6,7 @@ import {
   attendanceRecords,
   attendanceUploads,
   employeeProfiles,
+  holidays,
   leaveBalances,
   leaveRequests,
   leaveTypes,
@@ -28,7 +29,19 @@ function hhmmToMin(t: string | null): number | null {
   return m ? Number(m[1]) * 60 + Number(m[2]) : null;
 }
 
-/** Map the device status + annotation to our day_type + per-day LOP. */
+/** Map the device status + annotation to our day_type + per-day LOP.
+ *  The device knows nothing of company policy, so a plain "A" (no punch, no
+ *  note) is reinterpreted on two kinds of day:
+ *   - a company holiday (HR → Settings → Holidays) → holiday;
+ *   - a Saturday → the company-wide WFH Saturday, recorded as Present.
+ *  HR can still re-mark a genuine absence on those days. */
+export function classifyScannerDay(d: NormalizedDay, isHoliday: boolean): { dayType: AttendanceDayType; lop: number } {
+  const plainAbsent = d.status.replace(/\s/g, "") === "A" && !d.annotation && !d.inTime && !d.outTime;
+  if (plainAbsent && isHoliday) return { dayType: "holiday", lop: 0 };
+  if (plainAbsent && new Date(d.date + "T00:00:00Z").getUTCDay() === 6) return { dayType: "office", lop: 0 };
+  return classify(d);
+}
+
 function classify(d: NormalizedDay): { dayType: AttendanceDayType; lop: number } {
   const a = (d.annotation ?? "").toLowerCase();
   if (a.includes("wfh")) return { dayType: "wfh", lop: 0 };
@@ -82,8 +95,8 @@ export type AttendancePreview = {
 
 type ShiftCfg = { startMin: number; endMin: number; grace: number; earlyBefore: number; halfAfter: number };
 
-function buildRecord(d: NormalizedDay, shift: ShiftCfg): ProposedRecord {
-  const classified = classify(d);
+function buildRecord(d: NormalizedDay, shift: ShiftCfg, holidaySet: Set<string>): ProposedRecord {
+  const classified = classifyScannerDay(d, holidaySet.has(d.date));
   const dayType = normalizeCompanyDayType(d.date, classified.dayType);
   const lop = classified.lop;
   const inMin = hhmmToMin(d.inTime);
@@ -103,6 +116,16 @@ function buildRecord(d: NormalizedDay, shift: ShiftCfg): ProposedRecord {
     workedMinutes: d.totalMinutes,
     lopDays: lop,
   };
+}
+
+/** Company holidays within the report's period. */
+async function loadHolidaySet(parsed: { periodStart: string | null; periodEnd: string | null }): Promise<Set<string>> {
+  if (!parsed.periodStart || !parsed.periodEnd) return new Set();
+  const rows = await db
+    .select({ date: holidays.date })
+    .from(holidays)
+    .where(and(gte(holidays.date, parsed.periodStart), lte(holidays.date, parsed.periodEnd)));
+  return new Set(rows.map((r) => r.date));
 }
 
 async function loadEmployeeShifts(): Promise<{
@@ -140,7 +163,11 @@ async function loadEmployeeShifts(): Promise<{
   return { byBiometric };
 }
 
-function buildPreview(parsed: ReturnType<typeof parseBasicWorkDurationReport>, byBiometric: Awaited<ReturnType<typeof loadEmployeeShifts>>["byBiometric"]): AttendancePreview {
+function buildPreview(
+  parsed: ReturnType<typeof parseBasicWorkDurationReport>,
+  byBiometric: Awaited<ReturnType<typeof loadEmployeeShifts>>["byBiometric"],
+  holidaySet: Set<string>,
+): AttendancePreview {
   const matchedMap = new Map<number, PreviewEmployee>();
   const unmatchedMap = new Map<string, { code: string; name: string; days: number }>();
   for (const d of parsed.days) {
@@ -156,7 +183,7 @@ function buildPreview(parsed: ReturnType<typeof parseBasicWorkDurationReport>, b
       pe = { employeeId: emp.id, employeeCode: emp.code, name: emp.name, records: [] };
       matchedMap.set(emp.id, pe);
     }
-    pe.records.push(buildRecord(d, emp.shift));
+    pe.records.push(buildRecord(d, emp.shift, holidaySet));
   }
   const matched = [...matchedMap.values()].sort((a, b) => a.employeeCode.localeCompare(b.employeeCode));
   for (const pe of matched) pe.records.sort((a, b) => a.date.localeCompare(b.date));
@@ -173,63 +200,34 @@ function buildPreview(parsed: ReturnType<typeof parseBasicWorkDurationReport>, b
 export async function previewAttendance(user: SessionUser, bytes: Buffer): Promise<AttendancePreview> {
   assertHrAccess(user);
   const parsed = parseBasicWorkDurationReport(bytes);
-  const { byBiometric } = await loadEmployeeShifts();
-  return buildPreview(parsed, byBiometric);
+  const [{ byBiometric }, holidaySet] = await Promise.all([loadEmployeeShifts(), loadHolidaySet(parsed)]);
+  return buildPreview(parsed, byBiometric, holidaySet);
 }
 
-/** Commit a scanner file: upsert attendance_records, never clobbering approved-leave days. */
-export async function commitAttendance(
+export type ScannerDay = ProposedRecord & { employeeId: number };
+
+/** Upsert scanner days. Only raw, unreviewed scanner rows are ever refreshed:
+ *  anything a person stands behind — HR's manual marks, approved leave, the
+ *  imported grid, or a scanner day HR reviewed (stamped overridden_by_user_id) —
+ *  is kept as is. Returns rows written (inserted or refreshed) and kept. */
+export async function writeScannerDays(
   user: SessionUser,
-  bytes: Buffer,
-  fileName: string,
-  blobUrl: string | null,
-): Promise<{ committed: number; matchedEmployees: number; unmatched: number }> {
-  assertHrAccess(user);
-  const parsed = parseBasicWorkDurationReport(bytes);
-  const { byBiometric } = await loadEmployeeShifts();
-  const preview = buildPreview(parsed, byBiometric);
-
-  const [upload] = await db
-    .insert(attendanceUploads)
-    .values({
-      uploadedByUserId: user.id,
-      fileName,
-      blobUrl,
-      periodStart: preview.periodStart,
-      periodEnd: preview.periodEnd,
-      rowCount: preview.totalDays,
-      matchedCount: preview.matched.reduce((n, e) => n + e.records.length, 0),
-      unmatchedCount: preview.unmatched.reduce((n, u) => n + u.days, 0),
-      status: "committed",
-      createdBy: user.id,
-      updatedBy: user.id,
-    })
-    .returning({ id: attendanceUploads.id });
-
+  uploadId: number | null,
+  days: ScannerDay[],
+): Promise<{ committed: number; kept: number }> {
   let committed = 0;
-  const values = preview.matched.flatMap((e) =>
-    e.records.map((r) => ({
-      employeeId: e.employeeId,
-      date: r.date,
-      dayType: r.dayType,
-      isLate: r.isLate,
-      lateMinutes: r.lateMinutes,
-      isEarlyLeave: r.isEarlyLeave,
-      earlyMinutes: r.earlyMinutes,
-      firstIn: r.firstIn,
-      lastOut: r.lastOut,
-      workedMinutes: r.workedMinutes,
-      lopDays: String(r.lopDays),
-      source: "scanner" as const,
-      uploadId: upload.id,
-      createdBy: user.id,
-      updatedBy: user.id,
-    })),
-  );
-  // Upsert in chunks; preserve any day already sourced from an approved leave.
+  let kept = 0;
+  const values = days.map((r) => ({
+    ...r,
+    lopDays: String(r.lopDays),
+    source: "scanner" as const,
+    uploadId,
+    createdBy: user.id,
+    updatedBy: user.id,
+  }));
   for (let i = 0; i < values.length; i += 500) {
     const chunk = values.slice(i, i + 500);
-    await db
+    const written = await db
       .insert(attendanceRecords)
       .values(chunk)
       .onConflictDoUpdate({
@@ -248,13 +246,65 @@ export async function commitAttendance(
           uploadId: sql`excluded.upload_id`,
           updatedBy: user.id,
         },
-        setWhere: sql`${attendanceRecords.source} <> 'leave'`,
-      });
-    committed += chunk.length;
+        // Auto-applied company holidays (source 'auto-off') are kept too.
+        setWhere: sql`${attendanceRecords.source} = 'scanner' and ${attendanceRecords.overriddenByUserId} is null`,
+      })
+      .returning({ id: attendanceRecords.id });
+    committed += written.length;
+    kept += chunk.length - written.length;
   }
+  return { committed, kept };
+}
+
+/** Commit a scanner file: upsert attendance_records without overwriting days HR, leave or the import decided. */
+export async function commitAttendance(
+  user: SessionUser,
+  bytes: Buffer,
+  fileName: string,
+  blobUrl: string | null,
+): Promise<{ committed: number; kept: number; matchedEmployees: number; unmatched: number }> {
+  assertHrAccess(user);
+  const parsed = parseBasicWorkDurationReport(bytes);
+  const [{ byBiometric }, holidaySet] = await Promise.all([loadEmployeeShifts(), loadHolidaySet(parsed)]);
+  const preview = buildPreview(parsed, byBiometric, holidaySet);
+
+  const [upload] = await db
+    .insert(attendanceUploads)
+    .values({
+      uploadedByUserId: user.id,
+      fileName,
+      blobUrl,
+      periodStart: preview.periodStart,
+      periodEnd: preview.periodEnd,
+      rowCount: preview.totalDays,
+      matchedCount: preview.matched.reduce((n, e) => n + e.records.length, 0),
+      unmatchedCount: preview.unmatched.reduce((n, u) => n + u.days, 0),
+      status: "committed",
+      createdBy: user.id,
+      updatedBy: user.id,
+    })
+    .returning({ id: attendanceUploads.id });
+
+  const values = preview.matched.flatMap((e) =>
+    e.records.map((r): ScannerDay => ({
+      employeeId: e.employeeId,
+      date: r.date,
+      dayType: r.dayType,
+      isLate: r.isLate,
+      lateMinutes: r.lateMinutes,
+      isEarlyLeave: r.isEarlyLeave,
+      earlyMinutes: r.earlyMinutes,
+      firstIn: r.firstIn,
+      lastOut: r.lastOut,
+      workedMinutes: r.workedMinutes,
+      lopDays: r.lopDays,
+    })),
+  );
+  const { committed, kept } = await writeScannerDays(user, upload.id, values);
 
   return {
     committed,
+    kept,
     matchedEmployees: preview.matched.length,
     unmatched: preview.unmatched.length,
   };

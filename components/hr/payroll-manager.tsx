@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { MonthSwitcher } from "@/components/hr/month-switcher";
 import { useAppDialog } from "@/components/ui/app-dialog";
-import { generatePayrollAction, finalizePayrollAction } from "@/app/(app)/hr/payroll/actions";
+import { generatePayrollAction, finalizePayrollAction, acceptScannerDaysAction } from "@/app/(app)/hr/payroll/actions";
 import type { PayrollPreview, PayrollRunDetail, PayrollRunRow, PayslipLine } from "@/lib/dal/hr/payroll";
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -31,6 +31,7 @@ export function PayrollManager({
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<PayslipLine | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const status: "none" | "draft" | "finalized" = savedRun ? savedRun.run.status : "none";
   const lines = savedRun ? savedRun.lines : preview.lines;
@@ -41,6 +42,21 @@ export function PayrollManager({
     startTransition(async () => {
       const res = await generatePayrollAction(year, month);
       if (!res.ok) { setError(res.error); return; }
+      router.refresh();
+    });
+  }
+  async function acceptScanner() {
+    const confirmed = await confirmAction({
+      title: `Accept scanner attendance for ${monthLabel}?`,
+      description: "Scanner absences, half-days and late marks in this month will start counting toward pay. Re-mark any wrong day in Attendance first.",
+      confirmLabel: "Accept",
+    });
+    if (!confirmed) return;
+    setError(null);
+    startTransition(async () => {
+      const res = await acceptScannerDaysAction(year, month);
+      if (!res.ok) { setError(res.error); return; }
+      setNotice(`Accepted ${res.accepted} scanner day${res.accepted === 1 ? "" : "s"}.${savedRun ? " Regenerate the draft to apply them." : ""}`);
       router.refresh();
     });
   }
@@ -98,6 +114,36 @@ export function PayrollManager({
       </div>
 
       {error && <p className="rounded-md border border-[var(--negative-border)] bg-[var(--negative-subtle)] px-3 py-2 text-sm text-[var(--negative-text)]">{error}</p>}
+      {notice && <p className="rounded-md border border-[var(--positive-border)] bg-[var(--positive-subtle)] px-3 py-2 text-sm text-[var(--positive-text)]">{notice}</p>}
+
+      {status !== "finalized" && preview.unreviewedScanner.length > 0 && (
+        <div className="flex flex-wrap items-start gap-3 rounded-xl border border-[var(--pending-border)] bg-[var(--pending-subtle)] px-4 py-3">
+          <div className="min-w-0 flex-1 text-sm">
+            <div className="font-semibold text-[var(--pending-text)]">Scanner absences and lates not reviewed — they don’t reduce pay yet</div>
+            <div className="mt-1 text-xs text-text-secondary">
+              {preview.unreviewedScanner.map((u) => `${u.name} (${[u.absenceDays ? `${u.absenceDays} absent` : "", u.lates ? `${u.lates} late` : ""].filter(Boolean).join(", ")})`).join(" · ")}
+            </div>
+            <div className="mt-1 text-[11px] text-text-muted">Check them in Attendance, then accept so they count. Days HR has re-marked already count.</div>
+          </div>
+          <button onClick={acceptScanner} disabled={pending}
+            className="shrink-0 rounded-md border border-[var(--pending-border)] bg-surface px-3 py-1.5 text-sm font-semibold text-[var(--pending-text)] transition-colors hover:bg-surface-hover disabled:opacity-50">
+            Accept scanner days
+          </button>
+        </div>
+      )}
+
+      {preview.excluded.length > 0 && (
+        <details className="rounded-xl border border-border bg-surface px-4 py-3 text-sm">
+          <summary className="cursor-pointer font-medium text-text-primary">
+            {preview.excluded.length} employee profile{preview.excluded.length === 1 ? "" : "s"} not on this payroll
+          </summary>
+          <ul className="mt-2 space-y-0.5 text-xs text-text-secondary">
+            {preview.excluded.map((x) => <li key={x.employeeId}>{x.name} · {x.employeeCode} — {x.reason}</li>)}
+          </ul>
+          <p className="mt-2 text-[11px] text-text-muted">Set a gross salary in Employees to include someone; self-service-only profiles can stay as they are.</p>
+        </details>
+      )}
+
       {status === "none" && (
         <p className="text-sm text-text-muted">Live preview from committed attendance — not saved yet. Click “Generate draft” to persist payslips.</p>
       )}
@@ -122,6 +168,7 @@ export function PayrollManager({
                 <th className="px-3 py-2 text-right">Per day</th>
                 <th className="px-3 py-2 text-right">Days worked</th>
                 <th className="px-3 py-2 text-right">LOP days</th>
+                <th className="px-3 py-2 text-right" title="Earned leave balance: brought forward → carried forward">Leave bal.</th>
                 <th className="px-3 py-2 text-right">Earned</th>
                 <th className="px-3 py-2 text-right">Insurance</th>
                 <th className="px-3 py-2 text-right">PT</th>
@@ -141,6 +188,7 @@ export function PayrollManager({
                   <td className="px-3 py-2 text-right tabular text-text-secondary">{l.perDay.toLocaleString("en-IN")}</td>
                   <td className={`px-3 py-2 text-right tabular ${l.lopDays ? "text-[var(--negative-text)]" : "text-text-secondary"}`}>{l.daysWorked}</td>
                   <td className={`px-3 py-2 text-right tabular ${l.lopDays ? "text-[var(--negative-text)]" : "text-text-muted"}`}>{l.lopDays}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-right tabular text-text-muted">{l.breakdown?.leave ? `${l.breakdown.leave.opening} → ${l.breakdown.leave.closing}` : "—"}</td>
                   <td className="px-3 py-2 text-right tabular text-text-secondary">{l.earnedGross.toLocaleString("en-IN")}</td>
                   <td className={`px-3 py-2 text-right tabular ${l.insurance ? "text-[var(--negative-text)]" : "text-text-muted"}`}>{l.insurance.toLocaleString("en-IN")}</td>
                   <td className={`px-3 py-2 text-right tabular ${l.professionalTax ? "text-[var(--negative-text)]" : "text-text-muted"}`}>{l.professionalTax.toLocaleString("en-IN")}</td>
@@ -214,11 +262,22 @@ function BreakdownModal({ line, onClose }: { line: PayslipLine; onClose: () => v
             <Row k="Other allowance (remainder)" v={inr(b.otherAllowance)} />
             <div className="my-2 border-t border-border-subtle" />
             <Row k={`Per day (gross ÷ ${b.daysInMonth})`} v={inr(b.perDay)} />
+            {b.employedDays != null && (b.lop.fromNotEmployed ?? 0) > 0 && <Row k="Days employed this month" v={String(b.employedDays)} />}
             <Row k="Present days" v={String(b.presentDays)} />
             <Row k="Paid leave days" v={String(b.paidLeaveDays)} />
             <Row k="LOP from unpaid days (unpaid/½/HR-marked)" v={String(b.lop.fromDays)} />
             <Row k={`Late penalty (${b.lateCount} late${b.lateCount === 1 ? "" : "s"}; >3 → ½ day each)`} v={String(b.lop.fromLate)} />
+            {(b.lop.fromNotEmployed ?? 0) > 0 && <Row k="Before joining / after leaving" v={String(b.lop.fromNotEmployed)} />}
             <Row k="Total LOP days" v={String(b.lop.total)} strong />
+            {b.leave && (
+              <>
+                <div className="my-2 border-t border-border-subtle" />
+                <Row k="Earned leave brought forward" v={String(b.leave.opening)} />
+                <Row k="+ Accrued this month" v={String(b.leave.accrued)} />
+                <Row k="− Absences this month" v={String(b.leave.absences)} />
+                <Row k="Earned leave carried forward" v={String(b.leave.closing)} strong />
+              </>
+            )}
             <Row k={`Days worked (${b.daysInMonth} − LOP)`} v={String(b.daysWorked)} strong />
             <div className="my-2 border-t border-border-subtle" />
             <Row k="Earned (per day × days worked)" v={inr(b.earnedGross)} strong />
