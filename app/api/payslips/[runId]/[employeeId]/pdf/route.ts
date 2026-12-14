@@ -6,7 +6,12 @@ import { renderPayslipPdf } from "@/lib/hr/payslip-pdf/render";
 
 export const runtime = "nodejs";
 
-const id = (s: string) => (/^\d+$/.test(s) ? Number(s) : NaN);
+const PG_INT_MAX = 2147483647;
+/** A positive Postgres integer id, or NaN (anything larger makes Postgres throw). */
+const id = (s: string) => {
+  const n = /^\d{1,10}$/.test(s) ? Number(s) : NaN;
+  return n > 0 && n <= PG_INT_MAX ? n : NaN;
+};
 
 // One payslip as an A4 PDF. Who may read which payslip is decided inside
 // `getPayslipForPdf`: an employee only their own finalized slip, HR any line.
@@ -23,10 +28,15 @@ export async function GET(
   const employeeId = id(p.employeeId);
   if (!(runId > 0) || !(employeeId > 0)) return NextResponse.json({ error: "not found" }, { status: 404 });
 
-  const slip = await getPayslipForPdf({ id: Number(session.user.id), roles: session.user.roles }, runId, employeeId);
-  if (!slip) return NextResponse.json({ error: "not found" }, { status: 404 });
-
-  const pdf = await renderPayslipPdf(slip);
+  let slip, pdf;
+  try {
+    slip = await getPayslipForPdf({ id: Number(session.user.id), roles: session.user.roles }, runId, employeeId);
+    if (!slip) return NextResponse.json({ error: "not found" }, { status: 404 });
+    pdf = await renderPayslipPdf(slip);
+  } catch (e) {
+    console.error("[payslip-pdf:download]", e);
+    return NextResponse.json({ error: "not found" }, { status: 404 });
+  }
   return new NextResponse(pdf, {
     headers: {
       "Content-Type": "application/pdf",

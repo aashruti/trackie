@@ -40,6 +40,22 @@ describe("GET /api/payslips/[runId]/[employeeId]/pdf", () => {
     expect(loader.getPayslipForPdf).not.toHaveBeenCalled();
   });
 
+  it("is 404 for ids past the Postgres integer range", async () => {
+    expect((await call("2147483648", "1")).status).toBe(404);
+    expect((await call("1", "99999999999999999999")).status).toBe(404);
+    expect(loader.getPayslipForPdf).not.toHaveBeenCalled();
+  });
+
+  it("logs a failure and answers 404, never a 500 the browser would save", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    loader.getPayslipForPdf.mockRejectedValue(new Error("db down"));
+    const res = await call("2147483647", "1");
+    expect(res.status).toBe(404);
+    expect(res.headers.get("content-type")).toContain("application/json");
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
   it("streams the PDF as a private attachment", async () => {
     loader.getPayslipForPdf.mockResolvedValue(SAMPLE_PAYSLIP);
     const res = await call("1", "1");
