@@ -183,6 +183,7 @@ export function PayrollManager({
                   <td className="px-3 py-2">
                     <div className="font-medium text-text-primary">{l.name}</div>
                     <div className="text-[11px] text-text-muted">{l.employeeCode}</div>
+                    {savedRun && <a href={`/api/payslips/${savedRun.run.id}/${l.employeeId}/pdf`} download onClick={(e) => e.stopPropagation()} className="text-[11px] font-medium text-[var(--primary)] hover:underline">{status === "draft" ? "Draft PDF" : "PDF"}</a>}
                   </td>
                   <td className="px-3 py-2 text-right tabular text-text-secondary">{l.baseSalary.toLocaleString("en-IN")}</td>
                   <td className="px-3 py-2 text-right tabular text-text-secondary">{l.perDay.toLocaleString("en-IN")}</td>

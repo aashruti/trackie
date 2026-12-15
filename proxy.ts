@@ -17,9 +17,11 @@ export default auth((req) => {
   // Delivery file endpoints are called with fetch(): a redirect would re-POST
   // the upload to an HTML page, so answer with JSON (still denied here).
   const isDeliveryApi = path.startsWith("/api/delivery/");
+  // Payslip PDFs are downloads: a redirect would save the sign-in page as the file.
+  const isPayslipApi = path.startsWith("/api/payslips/");
 
   if (!roles) {
-    if (isDeliveryApi) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+    if (isDeliveryApi || isPayslipApi) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
     return NextResponse.redirect(new URL("/login", nextUrl));
   }
 
@@ -29,7 +31,9 @@ export default auth((req) => {
   // user, who would otherwise be wrongly blocked from /me/leave.
   const selfServe =
     path === "/team" || path.startsWith("/team/") ||
-    path === "/me" || path.startsWith("/me/");
+    path === "/me" || path.startsWith("/me/") ||
+    // An employee's own payslip PDF; the route itself enforces whose payslip it is.
+    isPayslipApi;
   if (!hasArea && isDeliveryApi) {
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }

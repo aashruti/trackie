@@ -53,3 +53,23 @@ describe("proxy on other paths", () => {
     expect(res.status).toBe(307);
   });
 });
+
+describe("proxy on /api/payslips/*", () => {
+  const PDF = "/api/payslips/12/34/pdf";
+
+  it("answers 401 JSON to a signed-out request instead of redirecting to the sign-in page", async () => {
+    const res = run(PDF)!;
+    expect(res.status).toBe(401);
+    expect(res.headers.get("location")).toBeNull();
+    expect(await res.json()).toEqual({ error: "unauthorized" });
+  });
+
+  it("lets any signed-in user through (the route checks whose payslip it is)", () => {
+    for (const roles of [[], ["viewer"], ["hr"]]) expect(run(PDF, roles)).toBeUndefined();
+  });
+
+  it("does not widen the self-service floor to other API routes", () => {
+    expect(run("/api/search", ["viewer"])?.status).toBe(307);
+    expect(run("/api/payslips-other", ["viewer"])?.status).toBe(307);
+  });
+});

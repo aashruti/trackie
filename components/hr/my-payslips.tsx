@@ -4,7 +4,7 @@ const MONTHS = ["January", "February", "March", "April", "May", "June", "July", 
 const inr = (n: number) => "₹" + n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const iso = (d: string) => new Date(d + "T00:00:00Z").toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
 
-export function MyPayslipsView({ slips }: { slips: MyPayslip[] }) {
+export function MyPayslipsView({ slips, employeeId }: { slips: MyPayslip[]; employeeId: number }) {
   return (
     <div className="space-y-5">
       <div>
@@ -16,14 +16,14 @@ export function MyPayslipsView({ slips }: { slips: MyPayslip[] }) {
         <div className="rounded-xl border border-border bg-surface px-4 py-12 text-center text-sm text-text-muted">No payslips yet.</div>
       ) : (
         <div className="space-y-5">
-          {slips.map((s) => <Payslip key={s.runId} slip={s} />)}
+          {slips.map((s) => <Payslip key={s.runId} slip={s} pdfHref={`/api/payslips/${s.runId}/${employeeId}/pdf`} />)}
         </div>
       )}
     </div>
   );
 }
 
-function Payslip({ slip: s }: { slip: MyPayslip }) {
+function Payslip({ slip: s, pdfHref }: { slip: MyPayslip; pdfHref: string }) {
   const deductions = s.lopAmount + s.insurance + s.professionalTax + s.tds;
   const earnings = s.baseSalary + s.additions;
 
@@ -33,6 +33,13 @@ function Payslip({ slip: s }: { slip: MyPayslip }) {
         <div className="text-[11px] font-semibold uppercase tracking-[0.16em] text-text-muted">Datagami HR</div>
         <h3 className="mt-1 text-lg font-semibold text-text-primary">Pay Slip for {MONTHS[s.month - 1]} {s.year}</h3>
         <p className="mt-0.5 text-xs text-text-muted">Salary period {iso(s.cycleStart)} to {iso(s.cycleEnd)}</p>
+        <a
+          href={pdfHref}
+          download
+          className="mt-3 inline-flex items-center rounded-md border border-border bg-surface px-3 py-1.5 text-xs font-medium text-text-primary transition-colors hover:bg-surface-hover"
+        >
+          Download PDF
+        </a>
       </header>
 
       <div className="grid border-b border-border md:grid-cols-2">
