@@ -5,7 +5,8 @@ import { useRouter } from "next/navigation";
 import { Badge } from "@/components/ui/badge";
 import { useAppDialog } from "@/components/ui/app-dialog";
 import type { LeaveRequestRow, BalanceLedgerRow } from "@/lib/dal/hr/leave";
-import { reviewLeaveAction, setLeaveBalanceAction, accrueAllToDateAction } from "@/app/(app)/hr/leave/actions";
+import { LEAVE_CARRY_FORWARD_CAP } from "@/lib/hr/leave-policy";
+import { reviewLeaveAction, setLeaveBalanceAction, accrueAllToDateAction, rolloverLeaveYearAction } from "@/app/(app)/hr/leave/actions";
 
 function initials(name: string) {
   return name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
@@ -235,6 +236,7 @@ function Ledger({ ledger, year }: { ledger: BalanceLedgerRow[]; year: number }) 
   const [editKey, setEditKey] = useState<string | null>(null);
   const [draft, setDraft] = useState({ entitlement: "", carriedForward: "", accrued: "", used: "", unpaidTaken: "" });
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   if (!ledger.length) {
     return <div className="rounded-xl border border-border bg-surface px-4 py-12 text-center text-sm text-text-muted">No employees.</div>;
@@ -287,18 +289,40 @@ function Ledger({ ledger, year }: { ledger: BalanceLedgerRow[]; year: number }) 
       router.refresh();
     });
   }
+  async function rollover() {
+    const confirmed = await confirmAction({
+      title: `Carry ${year - 1} leave into ${year}?`,
+      description: `Sets ${year}'s carry-forward for every active employee to their unused ${year - 1} balance, up to ${LEAVE_CARRY_FORWARD_CAP} days. Anything above that lapses. This runs on its own every 1 January; run it here to redo it after correcting ${year - 1} balances.`,
+      confirmLabel: "Carry over leave",
+      tone: "danger",
+    });
+    if (!confirmed) return;
+    setError(null);
+    setNotice(null);
+    startTransition(async () => {
+      const res = await rolloverLeaveYearAction(year);
+      if (!res.ok) { setError(res.error); return; }
+      setNotice(`Carried ${res.carried} days into ${year} across ${res.employees} employees; ${res.lapsed} days lapsed.`);
+      router.refresh();
+    });
+  }
   const doj = (iso: string | null) => (iso ? new Date(iso + "T00:00:00Z").toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" }) : null);
   const inputCls = "w-16 rounded border border-border-strong bg-surface px-1.5 py-1 text-right tabular text-text-primary focus:border-[var(--primary)] focus:outline-none";
 
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-3">
-        <p className="text-[11px] text-text-muted">Balances for {year}. Edit a row, or “Accrue to date” to set accrued pro-rata from date-of-joining.</p>
-        <button onClick={accrueAll} disabled={pending}
+        <p className="text-[11px] text-text-muted">Balances for {year}. Accrued updates on its own on the 1st of each month; edit a row, or “Accrue to date” to recalculate now.</p>
+        <button onClick={rollover} disabled={pending}
           className="ml-auto rounded-md border border-border-strong px-3 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50">
+          Carry over from {year - 1}
+        </button>
+        <button onClick={accrueAll} disabled={pending}
+          className="rounded-md border border-border-strong px-3 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50">
           Accrue all to date
         </button>
       </div>
+      {notice && <p className="rounded-md border border-border bg-surface-sunken px-3 py-2 text-sm text-text-secondary">{notice}</p>}
       {error && <p className="rounded-md border border-[var(--negative-border)] bg-[var(--negative-subtle)] px-3 py-2 text-sm text-[var(--negative-text)]">{error}</p>}
       <div className="overflow-hidden rounded-xl border border-border bg-surface">
         <table className="w-full text-sm">

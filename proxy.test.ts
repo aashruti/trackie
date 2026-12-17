@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/auth/config", () => ({ auth: (handler: unknown) => handler }));
 
-import proxy from "./proxy";
+import proxy, { config } from "./proxy";
 
 type Handler = (req: { nextUrl: URL; auth: unknown }) => Response | undefined;
 const run = (path: string, roles?: string[]) =>
@@ -71,5 +71,20 @@ describe("proxy on /api/payslips/*", () => {
   it("does not widen the self-service floor to other API routes", () => {
     expect(run("/api/search", ["viewer"])?.status).toBe(307);
     expect(run("/api/payslips-other", ["viewer"])?.status).toBe(307);
+  });
+});
+
+describe("proxy matcher", () => {
+  // Next anchors the matcher to the whole path.
+  const matches = (path: string) => config.matcher.some((m) => new RegExp(`^${m}$`).test(path));
+
+  it("skips /api/cron/* — the scheduler has no session; the route checks CRON_SECRET", () => {
+    expect(matches("/api/cron/leave-accrual")).toBe(false);
+  });
+
+  it("still guards other API and app paths", () => {
+    expect(matches("/api/search")).toBe(true);
+    expect(matches("/api/cronjob")).toBe(true);
+    expect(matches("/hr/leave")).toBe(true);
   });
 });
