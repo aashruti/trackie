@@ -1,12 +1,15 @@
 import { describe, it, expect, afterAll } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { db } from "@/lib/db/client";
-import { users, userRoles, employeeProfiles, leaveRequests, leaveTypes } from "@/lib/db/schema";
+import { users, userRoles, employeeProfiles, leaveBalances, leaveRequests, leaveTypes } from "@/lib/db/schema";
 import {
   cancelMyLeaveRequest,
   getOrCreateEmployeeForUser,
   hrRecipientEmails,
   monthsAccruedToDate,
+  rolloverLeaveYear,
+  runMonthlyLeaveJob,
+  carryOverTargetYear,
 } from "./leave";
 
 /** Pro-rata accrual months for Earned leave (1.5/mo), given date-of-joining. */
@@ -198,5 +201,135 @@ describe("cancelMyLeaveRequest — pending self-service cancellation", () => {
     if (requestId) await db.delete(leaveRequests).where(eq(leaveRequests.id, requestId));
     if (employeeId) await db.delete(employeeProfiles).where(eq(employeeProfiles.id, employeeId));
     if (userId) await db.delete(users).where(eq(users.id, userId));
+  });
+});
+
+describe("carryOverTargetYear — by India date", () => {
+  it("1 January (IST) → the year just begun", () => {
+    expect(carryOverTargetYear(new Date(Date.UTC(2027, 0, 1, 0, 30)))).toBe(2027); // 06:00 IST
+    expect(carryOverTargetYear(new Date(Date.UTC(2026, 11, 31, 19, 0)))).toBe(2027); // 00:30 IST on 1 Jan
+  });
+  it("December (IST) → next year", () => {
+    expect(carryOverTargetYear(new Date(Date.UTC(2026, 11, 31, 12, 0)))).toBe(2027);
+  });
+});
+
+describe("rolloverLeaveYear — closing balance carries up to 5 days, the rest lapses", () => {
+  // Far-future years so no real balance rows are touched.
+  const FROM = 2098;
+  const TO = 2099;
+  const RUN = String(Date.now()).slice(-7);
+  const userIds: number[] = [];
+  const empIds: number[] = [];
+
+  async function employee(suffix: string, status: "active" | "inactive" = "active"): Promise<number> {
+    const [u] = await db
+      .insert(users)
+      .values({ name: `Rollover ${suffix}`, email: `rollover-${suffix}-${RUN}@test.local`, passwordHash: "x", role: "viewer" })
+      .returning({ id: users.id });
+    userIds.push(u.id);
+    const [e] = await db
+      .insert(employeeProfiles)
+      .values({ userId: u.id, employeeCode: `R${suffix}${RUN}`, status, dateOfJoining: "2090-01-01" })
+      .returning({ id: employeeProfiles.id });
+    empIds.push(e.id);
+    return e.id;
+  }
+
+  it("carries min(5, carried + full-year accrual − used) and keeps overrides", async () => {
+    const [el] = await db
+      .select()
+      .from(leaveTypes)
+      .where(and(eq(leaveTypes.active, true), eq(leaveTypes.accrualMode, "monthly")))
+      .limit(1);
+    expect(el, "local DB needs an active monthly leave type (npm run db:seed-hr)").toBeDefined();
+    const ent = Number(el.annualEntitlement);
+
+    const big = await employee("big"); // 3 + ent − 10 → above the cap
+    const small = await employee("small"); // override 12/yr: 0 + 12 − 10 = 2
+    const over = await employee("over"); // overdrawn → carries 0
+    const gone = await employee("gone", "inactive"); // inactive → skipped
+    const preset = await employee("preset"); // TO row already exists with an override
+    const actor = { id: userIds[0], roles: ["hr" as const] };
+
+    const row = (employeeId: number, year: number, v: Partial<typeof leaveBalances.$inferInsert>) => ({
+      employeeId, leaveTypeId: el.id, year, ...v,
+    });
+    await db.insert(leaveBalances).values([
+      row(big, FROM, { carriedForward: "3", accrued: "0", used: "10" }), // stored accrued is stale on purpose
+      row(small, FROM, { entitlement: "12", carriedForward: "0", accrued: "12", used: "10" }),
+      row(over, FROM, { carriedForward: "0", accrued: String(ent), used: String(ent + 7) }),
+      row(gone, FROM, { carriedForward: "5", accrued: String(ent), used: "0" }),
+      row(preset, FROM, { carriedForward: "1", accrued: String(ent), used: String(ent) }),
+      row(preset, TO, { entitlement: "24", carriedForward: "0" }),
+    ]);
+
+    const { lines } = await rolloverLeaveYear(actor, TO);
+    const mine = lines.filter((l) => empIds.includes(l.employeeId));
+    const by = new Map(mine.map((l) => [l.employeeId, l]));
+    expect(by.get(big)).toMatchObject({ closing: 3 + ent - 10, carried: 5, lapsed: 3 + ent - 10 - 5 });
+    expect(by.get(small)).toMatchObject({ closing: 2, carried: 2, lapsed: 0 });
+    expect(by.get(over)).toMatchObject({ closing: -7, carried: 0, lapsed: 0 });
+    expect(by.has(gone)).toBe(false);
+
+    const read = async () => {
+      const rows = await db
+        .select()
+        .from(leaveBalances)
+        .where(and(inArray(leaveBalances.employeeId, empIds), eq(leaveBalances.year, TO)));
+      return new Map(rows.map((r) => [r.employeeId, r]));
+    };
+    const after = await read();
+    expect(after.get(big)?.carriedForward).toBe("5");
+    expect(after.get(small)).toMatchObject({ carriedForward: "2", entitlement: "12" }); // override follows
+    expect(after.get(over)?.carriedForward).toBe("0");
+    expect(after.has(gone)).toBe(false);
+    expect(after.get(preset)).toMatchObject({ carriedForward: "1", entitlement: "24" }); // HR's TO override wins
+
+    // Re-running changes nothing.
+    await rolloverLeaveYear(actor, TO);
+    const again = await read();
+    for (const [id, r] of after) expect(again.get(id)?.carriedForward).toBe(r.carriedForward);
+  });
+
+  it("is HR-only", async () => {
+    await expect(rolloverLeaveYear({ id: 0, roles: ["viewer" as const] }, TO)).rejects.toThrow();
+  });
+
+  it("1 January run carries over first, then accrues — as the system (no user)", async () => {
+    // 1 Jan 2099, 06:00 IST: carries 2098 → 2099 (rows from the test above), then
+    // accrues 2099 to date — 0 months, since 2099 is in the future.
+    const res = await runMonthlyLeaveJob(new Date(Date.UTC(TO, 0, 1, 0, 30)));
+    expect(res.year).toBe(TO);
+    expect(res.carryOver?.year).toBe(TO);
+    expect(res.carryOver?.employees).toBeGreaterThanOrEqual(4);
+    const rows = await db
+      .select()
+      .from(leaveBalances)
+      .where(and(inArray(leaveBalances.employeeId, empIds), eq(leaveBalances.year, TO)));
+    const big = rows.find((r) => r.employeeId === empIds[0]);
+    expect(big).toMatchObject({ carriedForward: "5", accrued: "0", updatedBy: null });
+  });
+
+  it("any other 1st only accrues — no carry-over, HR's edits survive", async () => {
+    await db
+      .update(leaveBalances)
+      .set({ carriedForward: "3.5" })
+      .where(and(eq(leaveBalances.employeeId, empIds[0]), eq(leaveBalances.year, TO)));
+    const res = await runMonthlyLeaveJob(new Date(Date.UTC(TO, 1, 1, 0, 30)));
+    expect(res.carryOver).toBeNull();
+    const [row] = await db
+      .select()
+      .from(leaveBalances)
+      .where(and(eq(leaveBalances.employeeId, empIds[0]), eq(leaveBalances.year, TO)));
+    expect(row.carriedForward).toBe("3.5");
+  });
+
+  afterAll(async () => {
+    if (empIds.length) await db.delete(leaveBalances).where(inArray(leaveBalances.employeeId, empIds));
+    // The monthly job also created 2099 rows for every other active employee.
+    await db.delete(leaveBalances).where(eq(leaveBalances.year, TO));
+    for (const id of empIds) await db.delete(employeeProfiles).where(eq(employeeProfiles.id, id));
+    for (const id of userIds) await db.delete(users).where(eq(users.id, id));
   });
 });

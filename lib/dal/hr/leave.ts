@@ -13,6 +13,8 @@ import {
 } from "@/lib/db/schema";
 import { assertHrAccess, type SessionUser } from "@/lib/dal/authz";
 import { UserError } from "@/lib/dal/errors";
+import { carryForwardFrom } from "@/lib/hr/leave-policy";
+import { todayIst } from "@/lib/hr/payroll-cycle";
 import type { AttendanceDayType, LeaveRequestStatus } from "@/lib/db/enums";
 
 export type LeaveTypeRow = {
@@ -288,11 +290,22 @@ function asOfMonthFor(year: number): number {
 const proRataAccrued = (doj: string | null, year: number, entitlement: number) =>
   round2(monthsAccruedToDate(doj, year, asOfMonthFor(year)) * (entitlement / 12));
 
+const validYear = (year: number) => {
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) throw new UserError("Invalid year.");
+};
+
 /** Bulk: set every active employee's accrued (for each monthly-accruing type) to
  *  its pro-rata to-date value, honouring each row's entitlement override. */
 export async function accrueAllToDate(user: SessionUser, year: number): Promise<{ employees: number }> {
   assertHrAccess(user);
-  if (!Number.isInteger(year) || year < 2000 || year > 2100) throw new UserError("Invalid year.");
+  validYear(year);
+  return accrueYear(user.id, year);
+}
+
+/** Core of accrue-to-date, shared by the HR button and the monthly job (actorId
+ *  null = system). Recomputes from the date each run, so re-running never
+ *  double-credits and a missed month is caught up on the next run. */
+async function accrueYear(actorId: number | null, year: number): Promise<{ employees: number }> {
   const [emps, types] = await Promise.all([
     db.select({ id: employeeProfiles.id, doj: employeeProfiles.dateOfJoining }).from(employeeProfiles).where(eq(employeeProfiles.status, "active")),
     db.select().from(leaveTypes).where(and(eq(leaveTypes.active, true), eq(leaveTypes.accrualMode, "monthly"))),
@@ -315,8 +328,8 @@ export async function accrueAllToDate(user: SessionUser, year: number): Promise<
         leaveTypeId: t.id,
         year,
         accrued: String(proRataAccrued(e.doj ?? null, year, ent)),
-        createdBy: user.id,
-        updatedBy: user.id,
+        createdBy: actorId,
+        updatedBy: actorId,
       };
     }),
   );
@@ -327,10 +340,113 @@ export async function accrueAllToDate(user: SessionUser, year: number): Promise<
       .values(rows)
       .onConflictDoUpdate({
         target: [leaveBalances.employeeId, leaveBalances.leaveTypeId, leaveBalances.year],
-        set: { accrued: sql`excluded.accrued`, updatedBy: user.id },
+        set: { accrued: sql`excluded.accrued`, updatedBy: actorId, updatedAt: sql`now()` },
       });
   }
   return { employees: emps.length };
+}
+
+export type RolloverLine = {
+  employeeId: number;
+  leaveTypeId: number;
+  closing: number; // carried + full-year accrual − used, in the year being closed
+  carried: number; // min(cap, closing) → next year's carriedForward
+  lapsed: number;
+};
+
+/** Year-end rollover (HR): close `toYear − 1` and carry up to the cap into `toYear`. */
+export async function rolloverLeaveYear(user: SessionUser, toYear: number): Promise<{ lines: RolloverLine[] }> {
+  assertHrAccess(user);
+  validYear(toYear);
+  return rolloverYear(user.id, toYear);
+}
+
+/** Close `toYear − 1` for every active employee and set `toYear`'s carriedForward
+ *  to min(cap, closing balance). Closing uses the full-year accrual recomputed from
+ *  the formula (the stored value may be stale if December's accrual never ran).
+ *  Idempotent: re-running recomputes the same carry. Employees with no balance row
+ *  in the closed year (joined since) carry nothing and are skipped. */
+async function rolloverYear(actorId: number | null, toYear: number): Promise<{ lines: RolloverLine[] }> {
+  const fromYear = toYear - 1;
+  const [emps, types] = await Promise.all([
+    db.select({ id: employeeProfiles.id, doj: employeeProfiles.dateOfJoining }).from(employeeProfiles).where(eq(employeeProfiles.status, "active")),
+    db.select().from(leaveTypes).where(and(eq(leaveTypes.active, true), eq(leaveTypes.accrualMode, "monthly"))),
+  ]);
+  const empIds = emps.map((e) => e.id);
+  const typeIds = types.map((t) => t.id);
+  if (!empIds.length || !typeIds.length) return { lines: [] };
+  const prev = await db
+    .select()
+    .from(leaveBalances)
+    .where(and(inArray(leaveBalances.employeeId, empIds), inArray(leaveBalances.leaveTypeId, typeIds), eq(leaveBalances.year, fromYear)));
+  const dojById = new Map(emps.map((e) => [e.id, e.doj ?? null]));
+  const typeById = new Map(types.map((t) => [t.id, t]));
+
+  const lines: RolloverLine[] = [];
+  const rows = prev.map((b) => {
+    const ent = b.entitlement != null ? n(b.entitlement) : n(typeById.get(b.leaveTypeId)!.annualEntitlement);
+    const accrued = round2(monthsAccruedToDate(dojById.get(b.employeeId) ?? null, fromYear, 12) * (ent / 12));
+    const closing = round2(n(b.carriedForward) + accrued - n(b.used));
+    const carried = carryForwardFrom(closing);
+    lines.push({ employeeId: b.employeeId, leaveTypeId: b.leaveTypeId, closing, carried, lapsed: round2(Math.max(0, closing) - carried) });
+    return {
+      employeeId: b.employeeId,
+      leaveTypeId: b.leaveTypeId,
+      year: toYear,
+      // A per-employee entitlement override follows the employee into the new year.
+      entitlement: b.entitlement,
+      carriedForward: String(carried),
+      createdBy: actorId,
+      updatedBy: actorId,
+    };
+  });
+  if (rows.length) {
+    await db
+      .insert(leaveBalances)
+      .values(rows)
+      .onConflictDoUpdate({
+        target: [leaveBalances.employeeId, leaveBalances.leaveTypeId, leaveBalances.year],
+        // Only the carry changes: an override HR already set on the new year wins.
+        set: { carriedForward: sql`excluded.carried_forward`, updatedBy: actorId, updatedAt: sql`now()` },
+      });
+  }
+  return { lines };
+}
+
+/** The monthly leave job (1st of each month, as the system). On 1 January it
+ *  first carries last year's leave over, then it accrues the current year to date. */
+export async function runMonthlyLeaveJob(now: Date = new Date()): Promise<{
+  year: number;
+  employees: number;
+  carryOver: Awaited<ReturnType<typeof runYearEndCarryOver>> | null;
+}> {
+  const carryOver = Number(todayIst(now).slice(5, 7)) === 1 ? await runYearEndCarryOver(now) : null;
+  const year = now.getUTCFullYear();
+  const { employees } = await accrueYear(null, year);
+  return { year, employees, carryOver };
+}
+
+/** The year a carry-over run fills, by India date: run in December → next year;
+ *  run in January (the 1st-of-month job) or later → the year just begun. */
+export function carryOverTargetYear(now: Date = new Date()): number {
+  const ist = todayIst(now);
+  const y = Number(ist.slice(0, 4));
+  return Number(ist.slice(5, 7)) === 12 ? y + 1 : y;
+}
+
+/** Year-end carry-over (as the system; the monthly job calls it on 1 January):
+ *  sets the new year's carry-forward for every active employee to min(5, closing
+ *  balance). HR can edit any row afterwards, or re-run it from the leave ledger. */
+export async function runYearEndCarryOver(now: Date = new Date()): Promise<{ year: number; employees: number; carried: number; lapsed: number }> {
+  const year = carryOverTargetYear(now);
+  const { lines } = await rolloverYear(null, year);
+  return { year, ...summarizeRollover(lines) };
+}
+
+/** Totals for a rollover run, for HR's notice and the job log. */
+export function summarizeRollover(lines: RolloverLine[]): { employees: number; carried: number; lapsed: number } {
+  const sum = (k: "carried" | "lapsed") => round2(lines.reduce((a, l) => a + l[k], 0));
+  return { employees: new Set(lines.map((l) => l.employeeId)).size, carried: sum("carried"), lapsed: sum("lapsed") };
 }
 
 /** Approve or reject a pending request. Debits balance + writes leave days on approve. */
